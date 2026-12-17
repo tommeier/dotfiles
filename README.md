@@ -134,10 +134,17 @@ Both previews leave the shell, checkouts and refs alone. A later `sup` fetches f
 Stashes are never dropped. Sharing a commit is a review hint and never a reason to delete a branch.
 
 `sup` returns a clean checkout to the default branch, or changes into its existing worktree.
-Dirty and detached checkouts stay put. It keeps locked worktrees, unfinished operations, nested
-repositories, branches still published on a remote and new branches with only a creation reflog
+Dirty and detached checkouts stay put. It keeps locked worktrees, unfinished operations,
+branches still published on a remote and new branches with only a creation reflog
 entry in the last 24 hours. Git's normal ignore rules apply to local files. Lock a worktree
 with `git worktree lock PATH` to keep its ignored data.
+
+Nested Git checkouts normally block removal. `sup` makes one exception for ignored Mix dependencies
+under `deps/<name>`. Each must be a standalone, detached checkout matching the source and commit
+in that worktree’s committed `mix.lock`. The commit must be reachable from a cached origin ref.
+Local branches, stashes, unreachable objects, hidden edits and extra files block removal.
+Only Rebar’s ignored compiler cache (`source.dag`) is allowed. The preview names each verified
+dependency or shows the first path that blocked cleanup. `clean-disk` still skips nested checkouts.
 
 Ancestry is checked against the fetched origin tip. Squashes require identical changes to paths,
 file modes and contents, with the affected files still matching upstream. `SUP_PATCH_ID_WINDOW`

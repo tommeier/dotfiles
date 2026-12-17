@@ -272,6 +272,122 @@ MOCK
   [ -d "$HOME/parent/.tmp/scratch/.git" ]
 }
 
+# Build a standalone detached Git dependency without contacting a package host.
+mix_checkout() {
+  project="$HOME/merged app"
+  dependency="$project/apps/example/deps/widget"
+  source_url=https://example.org/vendor/widget.git
+  git init -q -b trunk "$HOME/package"
+  echo source > "$HOME/package/module.ex"
+  printf '_build/\n*.swp\n' > "$HOME/package/.gitignore"
+  git -C "$HOME/package" add .
+  git -C "$HOME/package" commit -qm source
+  pin=$(git -C "$HOME/package" rev-parse HEAD)
+  mkdir -p apps/example
+  echo /deps/ > apps/example/.gitignore
+  touch apps/example/mix.exs
+  printf '%%{\n  "widget": {:git, "%s", "%s", [ref: "%s"]},\n}\n' "$source_url" "$pin" "$pin" > apps/example/mix.lock
+  git add apps/example
+  git commit -qm pin
+  git push -q
+  old_branch merged
+  git worktree add -q "$project" merged
+  git init -q "$dependency"
+  git -C "$dependency" fetch -q "$HOME/package" trunk:refs/remotes/origin/trunk
+  git -C "$dependency" remote add origin "$source_url"
+  git -C "$dependency" switch -q --detach "$pin"
+}
+
+@test "a clean detached Mix dependency at the committed pin permits ordinary worktree removal" {
+  mix_checkout
+  cache="$dependency/_build/prod/lib/.rebar3/rebar_compiler_erl"
+  mkdir -p "$cache"
+  touch "$cache/source.dag"
+  git -C "$dependency" config 'url.git@example.org:.insteadOf' https://example.org/
+  # Main may since have dropped or upgraded the package.
+  echo '%{}' > apps/example/mix.lock
+  git commit -qam upgrade
+  git push -q
+  run startup --audit
+  [ "$status" = 0 ]
+  [[ $output == *'would delete'* && $output == *'pinned Mix'* ]]
+  [ -f "$cache/source.dag" ]
+  has_branch merged
+  run startup
+  [ "$status" = 0 ]
+  [[ $output == *'Removed 1 worktree(s), 1 branch(es)'* ]]
+  [ ! -d "$project" ]
+  run ! has_branch merged
+}
+
+expect_kept() {
+  run startup
+  [ "$status" = 0 ]
+  [[ $output == *'contains another checkout'* && $output == *"$1"* ]]
+  has_branch merged
+  [ -f "$dependency/module.ex" ]
+}
+
+@test "a matching folder name alone cannot prove source or commit identity" {
+  mix_checkout
+  git -C "$dependency" remote set-url origin https://example.org/other/widget.git
+  expect_kept 'source'
+  git -C "$dependency" remote set-url origin "$source_url"
+  git -C "$dependency" commit -qm local --allow-empty
+  expect_kept 'commit'
+  git -C "$dependency" switch -q --detach "$pin"
+  expect_kept 'unreachable'
+}
+
+@test "protect unstaged, staged, untracked and ignored work and stashes in a pinned dependency" {
+  mix_checkout
+  echo draft >> "$dependency/module.ex"
+  expect_kept 'local files'
+  git -C "$dependency" add module.ex
+  expect_kept 'local files'
+  git -C "$dependency" stash push -qm 'local change'
+  expect_kept 'local refs'
+  git -C "$dependency" stash pop -q
+  git -C "$dependency" restore module.ex
+  touch "$dependency/note"
+  expect_kept 'local files'
+  mv "$dependency/note" "$dependency/note.swp"
+  expect_kept 'local files'
+}
+
+@test "protect local branches, incomplete operations and additional dependency worktrees" {
+  mix_checkout
+  git -C "$dependency" branch saved
+  expect_kept 'local refs'
+  git -C "$dependency" branch -qd saved
+  echo "$pin" > "$dependency/.git/MERGE_HEAD"
+  expect_kept 'MERGE_HEAD'
+  rm "$dependency/.git/MERGE_HEAD"
+  git -C "$dependency" worktree add -q --detach "$HOME/checkout"
+  expect_kept 'worktree'
+  [ -f "$HOME/checkout/module.ex" ]
+}
+
+@test "protect hidden edits, a checked out branch and a pin absent from origin refs" {
+  mix_checkout
+  git -C "$dependency" update-index --assume-unchanged module.ex
+  echo draft >> "$dependency/module.ex"
+  expect_kept 'hidden index'
+  git -C "$dependency" update-index --no-assume-unchanged module.ex
+  git -C "$dependency" restore module.ex
+  git -C "$dependency" update-ref -d refs/remotes/origin/trunk
+  expect_kept 'absent from origin'
+  git -C "$dependency" switch -qc active
+  expect_kept 'attached branch'
+}
+
+@test "a verified Mix dependency cannot hide a second, independent checkout" {
+  mix_checkout
+  git init -q "$project/apps/example/deps/other"
+  expect_kept 'deps/other'
+  [ -d "$project/apps/example/deps/other/.git" ]
+}
+
 @test "default checkout fast-forwards in place and respects paused operations" {
   advance_remote
   git rev-parse HEAD > .git/MERGE_HEAD
