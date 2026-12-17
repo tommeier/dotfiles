@@ -35,24 +35,15 @@ dbash() {
 # =============================================================================
 
 docker_prune_all() {
-  echo "⚠️  This will remove ALL:"
-  echo "   - Containers (running and stopped)"
-  echo "   - Images (including unused)"
-  echo "   - Volumes (all data will be lost)"
-  echo "   - Build cache"
-  echo ""
-  read "resp?Are you sure? [y/N] "
+  local resp
+  printf '%s\n' 'Prune stopped containers, unused images and networks, unused anonymous volumes and build cache? [y/N]'
+  IFS= read -r resp || return 1
   [[ "$resp" =~ ^[Yy]$ ]] || { echo "Aborted."; return 1; }
 
-  echo "Pruning containers..."
-  docker container prune --force
-  echo "Pruning images..."
-  docker image prune --all --force
-  echo "Pruning volumes..."
-  docker volume prune --force
-  echo "Pruning builder cache..."
-  docker builder prune --all --force
-  echo "Final system prune..."
-  docker system prune --all --force
-  echo "✅ Docker cleanup complete."
+  docker container prune --force &&
+    docker image prune --all --force &&
+    docker volume prune --force &&
+    docker builder prune --all --force &&
+    docker system prune --all --force &&
+    echo "✅ Docker cleanup complete."
 }

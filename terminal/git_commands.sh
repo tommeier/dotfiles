@@ -19,33 +19,35 @@ setup_gpg_signing_key() {
   fi
 
   # Find available secret keys
-  local keys=($(gpg --list-secret-keys --keyid-format LONG 2>/dev/null | grep -E "^sec" | sed -E 's/.*\/([A-Fa-f0-9]+).*/\1/'))
-
+  local key uid choice i=0
+  local keys=()
+  while IFS= read -r key; do
+    keys+=("$key")
+  done < <(gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1 == "sec" {print $5}')
   if [[ ${#keys[@]} -eq 0 ]]; then
     echo "⚠️  No GPG keys found. Run 'gpg --gen-key' to create one."
     return 1
-  elif [[ ${#keys[@]} -eq 1 ]]; then
-    export GPG_SIGNING_KEY="${keys[0]}"
-    _save_gpg_key_to_localrc "${keys[0]}"
-  else
+  fi
+  # Positional arguments use the same indexing in Bash and Zsh.
+  set -- "${keys[@]}"
+  if [[ $# -gt 1 ]]; then
     echo "Multiple GPG keys found. Select one:"
-    local i=1
-    for key in "${keys[@]}"; do
-      local uid=$(gpg --list-secret-keys "$key" 2>/dev/null | grep -E "^uid" | head -1 | sed 's/uid\s*\[.*\]\s*//')
+    for key in "$@"; do
+      uid=$(gpg --list-secret-keys "$key" 2>/dev/null | grep -E "^uid" | head -1 | sed 's/^uid[[:space:]]*\[.*\][[:space:]]*//')
+      i=$((i+1))
       echo "  $i) $key - $uid"
-      ((i++))
     done
     printf "Choice [1]: "
-    read -r choice
+    IFS= read -r choice || return 1
     choice=${choice:-1}
-    if [[ $choice -ge 1 && $choice -le ${#keys[@]} ]]; then
-      export GPG_SIGNING_KEY="${keys[$((choice-1))]}"
-      _save_gpg_key_to_localrc "${keys[$((choice-1))]}"
-    else
+    if [[ ! $choice =~ ^[1-9][0-9]{0,3}$ ]] || (( choice > $# )); then
       echo "Invalid choice"
       return 1
     fi
+    shift "$((choice-1))"
   fi
+  export GPG_SIGNING_KEY="$1"
+  _save_gpg_key_to_localrc "$1"
 }
 
 _save_gpg_key_to_localrc() {
@@ -53,6 +55,7 @@ _save_gpg_key_to_localrc() {
   # Use .localrc for machine-specific settings (not tracked in git)
   local localrc="$HOME/.localrc"
 
+  [[ -n $key && ! -L $localrc ]] || return 1
   # Create file if it doesn't exist with secure permissions
   if [[ ! -f "$localrc" ]]; then
     touch "$localrc"
@@ -68,7 +71,7 @@ _save_gpg_key_to_localrc() {
     echo "✅ Added GPG_SIGNING_KEY to ~/.localrc"
   fi
 
-  echo "ℹ️  Run 'REPLACE_ALL=true rake install' in your dotfiles to regenerate gitconfig"
+  echo "ℹ️  Run 'rake gitconfig' in your dotfiles to regenerate gitconfig"
 }
 
 # Check if GPG signing is properly configured (for shell startup)

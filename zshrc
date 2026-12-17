@@ -4,7 +4,8 @@
 # Enable gpg signing with gitconfig commit.gpgsign
 # Note - _must_ be above powerlevel10k instant prompt init
 # https://unix.stackexchange.com/a/608921
-export GPG_TTY=$(tty)
+typeset -gU PATH path
+[[ -t 0 ]] && export GPG_TTY="$TTY"
 
 # ==============================================================================
 # History Configuration
@@ -59,7 +60,7 @@ export BREW_BIN='/opt/homebrew/bin/brew'
 
 if [ -x "$BREW_BIN" ]; then
   eval "$($BREW_BIN shellenv)"
-  export BREW_PREFIXED=$(brew --prefix)
+  export BREW_PREFIXED="${HOMEBREW_PREFIX:-${BREW_BIN%/bin/brew}}"
 fi
 
 # ==============================================================================
@@ -79,8 +80,6 @@ source ~/.terminal/xcode_commands.sh
 source ~/.terminal/zsh/zsh_commands.sh
 source ~/.terminal/zsh/completions.sh
 source ~/.terminal/modern_tools.sh
-
-export TERM="xterm-256color"
 
 # ==============================================================================
 # Mise (Runtime Version Manager)
@@ -129,16 +128,13 @@ check_gpg_signing
 # zoxide - Smarter cd command
 # ==============================================================================
 # Must be initialized AFTER mise, orbstack, and p10k to avoid hook conflicts.
-# Guard prevents double init (.zprofile sources .zshrc, then zsh sources it again).
-# _ZO_DOCTOR=0 silences a false positive — init IS last, doctor gets confused by
-# the double-source path.
+# Guard against re-sourcing the interactive config.
 #
 # --cmd cd: replaces `cd` with a function that does `builtin cd` when the arg
 # is an existing directory, falls back to zoxide frecent matching otherwise.
 # This avoids the footgun where `cd relative/path` jumps to a different
 # checkout because zoxide ranked it higher. Also provides `cdi` for interactive.
 if command -v zoxide >/dev/null 2>&1 && [[ -z "$__ZOXIDE_INITIALIZED" ]]; then
-  export _ZO_DOCTOR=0
   eval "$(zoxide init zsh --cmd cd)"
   __ZOXIDE_INITIALIZED=1
 fi

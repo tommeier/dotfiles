@@ -12,40 +12,38 @@ git clone git@github.com:tommeier/dotfiles.git ~/src/personal/dotfiles
 ~/src/personal/dotfiles/bin/bootstrap
 ```
 
-The bootstrap script will:
-1. Install Xcode Command Line Tools
-2. Install Homebrew and packages from Brewfile
-3. Install Oh My Zsh and Powerlevel10k
-4. Set up fzf key bindings
-5. Install dotfiles
-6. Optionally apply macOS defaults
+Bootstrap installs the command line tools, Homebrew packages and dotfiles before setting up Oh My Zsh,
+Powerlevel10k and fzf. It preserves an existing `.zshrc` and asks before applying macOS defaults.
 
-## Manual Installation
+## Manual installation
 
-### Prerequisites
-
-```bash
-# Homebrew
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-
-# Core dependencies
-brew bundle --file=~/src/personal/dotfiles/Brewfile
-
-# Oh My Zsh
-sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
-
-# Powerlevel10k theme
-git clone --depth=1 https://github.com/romkatv/powerlevel10k.git $ZSH_CUSTOM/themes/powerlevel10k
-```
-
-### Install Dotfiles
+With Xcode command line tools and Homebrew available, run the installer from the checkout.
 
 ```bash
 cd ~/src/personal/dotfiles
-REPLACE_ALL=true rake install
+brew bundle --file=Brewfile
+rake preview
+rake install
 ```
 
-Without `REPLACE_ALL=true`, you'll be prompted for each existing file.
+The installer links missing files, including the Powerlevel10k prompt and Claude status line.
+It skips conflicts by default. To replace them, inspect `REPLACE_ALL=true rake preview` and
+then run `REPLACE_ALL=true rake install`. Replaced entries move to a private
+`~/dotfiles-backup-*` directory. The installer prints the path for each backup.
+
+Claude settings are a local JSON file. When merging defaults, your local keys win, including hooks,
+plugins and model choices. Run `rake gitconfig` to update just the managed Git block. Keep custom
+settings and credential helpers below it. Use `DRY_RUN=true rake gitconfig` to preview the action.
+
+For manual shell setup, install Oh My Zsh after linking the dotfiles.
+
+```bash
+KEEP_ZSHRC=yes sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
+git clone --depth=1 https://github.com/romkatv/powerlevel10k.git ~/.oh-my-zsh/custom/themes/powerlevel10k
+```
+
+Interactive Zsh reads the private and local shell files once at startup. Command-only logins
+set up the path and mise shims without sourcing interactive configuration.
 
 ### Apply macOS Defaults
 
@@ -92,7 +90,10 @@ Configure project root directories in `terminal/completion_scripts/project_compl
 ### Disk Cleanup
 
 `clean-disk` reclaims space from old Codex session logs, stale Git worktrees, the pnpm store,
-Docker, Xcode DerivedData and app caches. Use `--sessions-cap-gb N` for an optional log size cap.
+Docker, Xcode DerivedData and app caches. The default session retention is 14 days.
+`--keep-days N` requires at least three days for both live and archived sessions.
+The optional `--sessions-cap-gb N` deletes the oldest remaining live sessions first,
+always keeping the last three days. Zero disables the cap.
 
 ```bash
 clean-disk                   # preview removals and estimated space
@@ -104,7 +105,14 @@ clean-disk --help
 
 `cleandisk` is a shell alias for `clean-disk`. The preview ranks estimated savings by category.
 Docker and Homebrew cleanup can free additional space. After a run, the summary shows the change
-in free space on the volume containing your home directory.
+in free space on the volume containing your home directory. A failed deletion or prune
+produces a non-zero exit status. The summary separates failures from warnings.
+
+Docker volume counts are a snapshot. Removing stopped containers can make more anonymous
+volumes eligible. The preview lists volumes attached only to stopped containers.
+Use `--run --verbose` for full Docker output. Named task volumes require `--volumes`.
+The pnpm store must resolve to a recognised store under your home directory. Linked
+cache directories are skipped.
 
 `--quick` skips Docker's size report, the simulator list and the largest-cache survey.
 With `--run` it also skips measuring the pnpm and app caches before deleting them.
@@ -124,12 +132,19 @@ detached commits stay protected. Even with `--purge-stale`, nested repositories 
 To run normal cleanup on Mondays and Thursdays at 12:30, check a manual run first.
 
 ```bash
-rake launchd
+DRY_RUN=true rake launchd    # preview the generated plist
+rake launchd                 # enable scheduling
 ```
 
-This copies `launchd/au.xmo.clean-disk.plist` into `~/Library/LaunchAgents`
-(copied, not symlinked — launchd rejects symlinked plists) and loads it via
-`launchctl bootstrap`. Logs land in `~/.cache/xmo-cleanup/launchd.log`.
+The task renders `launchd/au.xmo.clean-disk.plist.erb` into `~/Library/LaunchAgents`,
+validates it and loads it with `launchctl bootstrap`. The job runs the script directly with
+an explicit PATH. Both output streams go to `~/.cache/xmo-cleanup/launchd.log`.
+
+### Xcode cleanup
+
+`clear_xcode_data` empties DerivedData and Xcode's cache. It leaves device backups,
+archives and simulator contents alone. Use `clear_xcode_archives --delete-all` to remove
+every archive or `reset_simulators_state --erase-all` to erase all simulators.
 
 ### Git Helpers
 
@@ -182,7 +197,7 @@ The helpers use Ruby's standard library. Run `bats test` to test with disposable
 | `d`, `dps`, `dpsa` | Docker, ps, ps -a |
 | `dc`, `dcu`, `dcd` | Docker Compose up/down |
 | `dsh <container>` | Shell into container |
-| `docker_prune_all` | Remove all Docker resources (with confirmation) |
+| `docker_prune_all` | Confirm pruning stopped containers, unused images, networks, anonymous volumes and build cache |
 
 ### Rails/Ruby Shortcuts
 
@@ -232,7 +247,7 @@ Create `~/.localrc` for settings specific to one machine. This file is sourced a
 - GPG signing is auto-configured during install
 - History ignores commands prefixed with space (`HIST_IGNORE_SPACE`)
 - `.localrc` has 600 permissions (owner-only)
-- Destructive commands require confirmation
+- Disk cleanup previews changes by default
 
 ## Directory Structure
 
@@ -271,7 +286,7 @@ check_gpg_signing
 setup_gpg_signing_key
 
 # Regenerate gitconfig
-cd ~/src/personal/dotfiles && REPLACE_ALL=true rake install
+cd ~/src/personal/dotfiles && rake gitconfig
 ```
 
 ### Shell Not Loading Correctly
@@ -291,7 +306,7 @@ reload
 Make sure Homebrew packages are installed:
 
 ```bash
-brew bundle --file=~/src/personal/dotfiles/Brewfile
+brew bundle --file="$HOME/src/personal/dotfiles/Brewfile"
 ```
 
 ## License

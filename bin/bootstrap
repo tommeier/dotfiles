@@ -58,11 +58,25 @@ else
 fi
 
 # =============================================================================
+# Dotfiles
+# =============================================================================
+if [[ -d "${DOTFILES_DIR}" ]]; then
+  echo "🔗 Installing dotfiles..."
+  cd "${DOTFILES_DIR}"
+  rake install
+else
+  echo "⚠️  Dotfiles directory not found at ${DOTFILES_DIR}"
+  echo "   Clone dotfiles first:"
+  echo "   git clone git@github.com:tommeier/dotfiles.git ${DOTFILES_DIR}"
+  exit 1
+fi
+
+# =============================================================================
 # Oh My Zsh
 # =============================================================================
 if [[ ! -d "${HOME}/.oh-my-zsh" ]]; then
   echo "🐚 Installing Oh My Zsh..."
-  sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
+  KEEP_ZSHRC=yes sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
 else
   echo "✅ Oh My Zsh already installed"
 fi
@@ -84,20 +98,6 @@ fi
 if command -v fzf &>/dev/null; then
   echo "🔧 Setting up fzf key bindings..."
   "$(brew --prefix)/opt/fzf/install" --key-bindings --completion --no-update-rc --no-bash --no-fish 2>/dev/null || true
-fi
-
-# =============================================================================
-# Dotfiles
-# =============================================================================
-if [[ -d "${DOTFILES_DIR}" ]]; then
-  echo "🔗 Installing dotfiles..."
-  cd "${DOTFILES_DIR}"
-  REPLACE_ALL=true rake install
-else
-  echo "⚠️  Dotfiles directory not found at ${DOTFILES_DIR}"
-  echo "   Clone dotfiles first:"
-  echo "   git clone git@github.com:tommeier/dotfiles.git ${DOTFILES_DIR}"
-  exit 1
 fi
 
 # =============================================================================
@@ -144,7 +144,7 @@ fi
 # macOS Defaults (optional)
 # =============================================================================
 echo ""
-read -p "Apply macOS defaults? (requires restart) [y/N] " apply_macos || apply_macos="n"
+read -r -p "Apply macOS defaults? (requires restart) [y/N] " apply_macos || apply_macos="n"
 if [[ "${apply_macos}" =~ ^[Yy]$ ]]; then
   echo "🍎 Applying macOS defaults..."
   "${DOTFILES_DIR}/bin/macos"
@@ -158,6 +158,6 @@ echo "✅ Bootstrap complete!"
 echo ""
 echo "Next steps:"
 echo "  1. Restart your terminal (or run: exec zsh)"
-echo "  2. Run 'p10k configure' to customize your prompt"
+echo "  2. Edit ~/.p10k.zsh to customize your prompt"
 echo "  3. Add any secrets to ~/.localrc"
 echo ""

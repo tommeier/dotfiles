@@ -1,59 +1,47 @@
 alias delete_unavailable_simulators='xcrun simctl delete unavailable'
 
-function close_simulators {
-  echo "Ensure all possible clients of CoreSimulatorService are no longer running:"
-  killall Xcode 2> /dev/null
-  killall Instruments 2> /dev/null
-  killall 'iOS Simulator' 2> /dev/null
-  killall Simulator 2> /dev/null
-  killall 'Simulator (Watch)' 2> /dev/null
-  killall ibtoold 2> /dev/null
-  killall simctl 2> /dev/null
-
-  echo "Killing simulator:"
-  sudo killall -9 com.apple.CoreSimulator.CoreSimulatorService
+# Shut down devices through CoreSimulator without killing Xcode or its services.
+close_simulators() {
+  xcrun simctl shutdown all
 }
 
-function reset_simulators_state {
-  echo "Resetting state of simulators"
-  close_simulators
-
-  echo "Removing all the data and logs:"
-  rm -rf ~/Library/*/CoreSimulator
+reset_simulators_state() {
+  [[ ${1:-} == --erase-all ]] || {
+    printf '%s\n' 'This erases every simulator. Use reset_simulators_state --erase-all to continue.' >&2
+    return 1
+  }
+  close_simulators && xcrun simctl erase all
 }
 
-function delete_appium_simulators {
-  xcrun simctl list devices | grep appiumTest | cut -d "(" -f 2 | cut -d ")" -f 1 | xargs xcrun simctl delete
+delete_appium_simulators() {
+  local devices device
+  devices=$(xcrun simctl list devices) || return 1
+  while IFS= read -r device; do
+    [[ $device =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || continue
+    xcrun simctl delete "$device" || return 1
+  done < <(awk -F '[()]' '/appiumTest/ {print $2}' <<< "$devices")
 }
 
-function clear_xcode_data {
-  echo "Clearing all xcode data"
-  close_simulators
+clear_xcode_data() {
+  local dir
+  for dir in "$HOME/Library/Developer/Xcode/DerivedData" "$HOME/Library/Caches/com.apple.dt.Xcode"; do
+    [[ -d "$dir" ]] || continue
+    [[ "$(cd -P -- "$dir" && pwd -P)" == "$dir" ]] || {
+      printf 'Skipping linked directory %s\n' "$dir" >&2
+      return 1
+    }
+    find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || return 1
+    printf 'Cleared %s\n' "$dir"
+  done
+}
 
-  echo "Removing all debug build cache data:"
-  rm -rf ~/Library/Developer/Xcode/DerivedData/*
-
-  echo "Removing all build archives:"
-  rm -rf ~/Library/Developer/Xcode/Archives/*
-
-  echo "Removing all the simulator data and logs:"
-  rm -rf ~/Library/*/CoreSimulator
-
-  echo "Removing Xcode caches:"
-  rm -rf ~/Library/Caches/com.apple.dt.Xcode
-
-  echo "Removing old mobile archives:"
-  rm -rf "$HOME/Library/Application Support/MobileSync/Backup/"*
-
-  echo "Removing device logs:"
-  rm -rf "$HOME/Library/Developer/Xcode/iOS Device Logs/"*
-
-  echo "Done"
-
-  echo
-  echo "Manually clear any irrelevent iOS support here: "
-  IOS_LOCATION=~/Library/Developer/Xcode/iOS\ DeviceSupport/
-  echo "$IOS_LOCATION"
-
-  ls -lh "$IOS_LOCATION"
+clear_xcode_archives() {
+  local dir="$HOME/Library/Developer/Xcode/Archives"
+  [[ -d "$dir" ]] || return 0
+  [[ ${1:-} == --delete-all ]] || {
+    printf 'Review %s first. Use clear_xcode_archives --delete-all to delete every archive.\n' "$dir" >&2
+    return 1
+  }
+  [[ "$(cd -P -- "$dir" && pwd -P)" == "$dir" ]] || return 1
+  find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 }

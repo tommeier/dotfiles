@@ -1,153 +1,183 @@
 # frozen_string_literal: true
 
-require 'rake'
+require 'cgi'
 require 'erb'
 require 'fileutils'
-
-# Explicit list of dotfiles to install (symlinked to ~/.filename)
-DOTFILES = %w[
-  zshrc
-  zprofile
-  bashrc
-  bash_profile
-  gitconfig.erb
-  gitignore
-  gitk
-  irbrc
-  pryrc
-  psqlrc
-  gemrc
-  railsrc
-  ackrc
-  editorconfig
-  terminal
-  bin
-  .tool-versions
-  .ruby-version
-  git-prompt-colors.sh
-  claude/settings.json
-  claude/CLAUDE.md
-].freeze
+require 'json'
+require 'rake'
+require 'tempfile'
+require 'tmpdir'
 
 HOME = ENV.fetch('HOME')
+ROOT = File.expand_path(__dir__)
+DOTFILES = %w[
+  zshrc zprofile bashrc bash_profile gitignore gitk irbrc pryrc psqlrc gemrc railsrc
+  ackrc editorconfig terminal bin .tool-versions .ruby-version git-prompt-colors.sh
+  claude/CLAUDE.md claude/statusline.sh p10k.zsh
+].freeze
 
-# Install dotfiles to home directory
-# Set REPLACE_ALL=true to skip prompts
-desc 'Install dotfiles into home directory'
-task :install do
-  replace_all = ENV['REPLACE_ALL'] == 'true'
-
-  preload_private_environment
-  ensure_gpg_signing_key
-
-  DOTFILES.each do |file|
-    next unless File.exist?(file)
-
-    install_dotfile(file, replace_all: replace_all)
+class Installer
+  def initialize(preview: false)
+    @preview = preview || ENV['DRY_RUN'] == 'true'
+    @replace = ENV['REPLACE_ALL'] == 'true'
   end
 
-  puts "\nDotfiles installed successfully."
+  def install
+    DOTFILES.each do |file|
+      source = File.join(ROOT, file)
+      next unless File.exist?(source)
+
+      target = File.join(HOME, ".#{file.delete_prefix('.')}")
+      next if File.identical?(source, target)
+
+      change(target, 'link') { File.symlink(source, target) }
+    end
+    install_claude
+    install_git
+  end
+
+  def install_git
+    target = File.join(HOME, '.gitconfig')
+    if !@replace && (File.exist?(target) || File.symlink?(target))
+      puts "skip existing #{target}"
+      return
+    end
+    # The template needs only the signing key. Never import the full shell environment.
+    localrc = File.join(HOME, '.localrc')
+    if File.file?(localrc)
+      key = File.read(localrc)[/^export GPG_SIGNING_KEY=["']?([a-zA-Z0-9]+)["']?$/, 1]
+      ENV['GPG_SIGNING_KEY'] = key if key
+    end
+    ensure_gpg_signing_key unless @preview
+    template = File.read(File.join(ROOT, 'gitconfig.erb'))
+    defaults = ERB.new(template).result(binding).strip
+    marker = "# >>> dotfiles defaults >>>\n"
+    finish = "\n# <<< dotfiles defaults <<<\n"
+    existing = regular_contents(target)
+    local = existing.to_s
+    if local.start_with?(marker)
+      abort 'Incomplete managed Git config block' unless local.include?(finish)
+      local = local.partition(finish).last
+    else
+      # Older generated configs have no markers. Only the signing key may differ.
+      previous = local[/^  signingkey = .*$/]
+      legacy = previous ? defaults.sub(/^  signingkey = .*$/) { previous } : defaults
+      if local == legacy || local.start_with?(legacy + "\n")
+        local = local.delete_prefix(legacy).delete_prefix("\n")
+      end
+    end
+    write(target, marker + defaults + finish + local)
+  end
+
+  private
+
+  def regular_contents(target)
+    File.read(target) if !File.symlink?(target) && File.file?(target)
+  end
+
+  def install_claude
+    target = File.join(HOME, '.claude/settings.json')
+    return if linked_parent?(target)
+
+    defaults = JSON.parse(File.read(File.join(ROOT, 'claude/settings.json')))
+    existing = regular_contents(target)
+    if existing
+      local = JSON.parse(existing)
+      defaults.merge!(local)
+      return if defaults == local
+    end
+    # Claude writes runtime settings here. A symlink would write into the public repo.
+    write(target, JSON.pretty_generate(defaults) + "\n")
+  end
+
+  def write(target, body)
+    return if regular_contents(target) == body
+
+    change(target, 'generate') do
+      Tempfile.create('dotfiles', File.dirname(target)) do |file|
+        file.write(body)
+        file.close
+        File.rename(file.path, target)
+      end
+    end
+  end
+
+  def linked_parent?(target)
+    parent = File.dirname(target)
+    return false if parent == HOME || !File.symlink?(parent)
+
+    puts "skip linked parent #{parent}"
+    true
+  end
+
+  def change(target, action)
+    return if linked_parent?(target)
+
+    occupied = File.exist?(target) || File.symlink?(target)
+    if occupied && !@replace
+      puts "skip existing #{target}"
+      return
+    end
+    puts "#{@preview ? 'would ' : ''}#{occupied ? 'back up and ' : ''}#{action} #{target}"
+    return if @preview
+
+    FileUtils.mkdir_p(File.dirname(target))
+    if occupied
+      @backup ||= Dir.mktmpdir('dotfiles-backup-', HOME)
+      backup = File.join(@backup, target.delete_prefix(HOME + '/'))
+      FileUtils.mkdir_p(File.dirname(backup))
+      File.rename(target, backup)
+      puts "  saved #{backup}"
+    end
+    begin
+      yield
+    rescue StandardError
+      File.rename(backup, target) if backup && !File.exist?(target) && !File.symlink?(target)
+      raise
+    end
+  end
 end
 
-# Schedule clean-disk (Mon + Thu 12:30) as a launchd user agent.
-# Copied, not symlinked — launchd rejects symlinked plists on recent macOS.
-desc 'Install the clean-disk launchd schedule (Mon + Thu 12:30)'
-task :launchd do
-  label = 'au.xmo.clean-disk'
-  target = File.join(HOME, 'Library/LaunchAgents', "#{label}.plist")
+desc 'Preview changes without writing files or probing GPG'
+task(:preview) { Installer.new(preview: true).install }
 
-  FileUtils.mkdir_p(File.join(HOME, '.cache/xmo-cleanup')) # log destination
-  FileUtils.mkdir_p(File.dirname(target))
-  FileUtils.cp("launchd/#{label}.plist", target)
+desc 'Install missing dotfiles. REPLACE_ALL=true backs up conflicts first'
+task(:install) { Installer.new.install }
 
-  uid = Process.uid
-  system("launchctl bootout gui/#{uid}/#{label} 2>/dev/null") # reload if present
-  if system("launchctl bootstrap gui/#{uid} #{target}")
-    puts "✅ #{label} loaded — Mon + Thu 12:30, logs in ~/.cache/xmo-cleanup/launchd.log"
-    puts "   Watch a manual `clean-disk --run` once before trusting the schedule."
-  else
-    abort "❌ launchctl bootstrap failed for #{target}"
-  end
+desc 'Regenerate only the managed Git defaults'
+task :gitconfig do
+  ENV['REPLACE_ALL'] = 'true'
+  Installer.new.install_git
 end
 
 task default: :install
 
+desc 'Install the clean-disk schedule (Mon + Thu 12:30)'
+task :launchd do
+  label = 'au.xmo.clean-disk'
+  target = File.join(HOME, 'Library/LaunchAgents', "#{label}.plist")
+  template = File.read(File.join(ROOT, "launchd/#{label}.plist.erb"))
+  xml = ERB.new(template).result(binding)
+  if ENV['DRY_RUN'] == 'true'
+    puts xml
+    next
+  end
+
+  FileUtils.mkdir_p(File.join(HOME, '.cache/xmo-cleanup'))
+  FileUtils.mkdir_p(File.dirname(target))
+  Tempfile.create(label, File.dirname(target)) do |file|
+    file.write(xml)
+    file.close
+    abort 'Invalid launch agent' unless system('plutil', '-lint', file.path)
+    File.rename(file.path, target)
+  end
+  domain = "gui/#{Process.uid}"
+  system('launchctl', 'bootout', "#{domain}/#{label}", err: File::NULL)
+  abort "Cannot load #{target}" unless system('launchctl', 'bootstrap', domain, target)
+  puts "Loaded #{label} for Mondays and Thursdays at 12:30"
+end
+
 private
-
-def install_dotfile(file, replace_all: false)
-  target_name = file.delete_prefix('.').sub(/\.erb$/, '')
-  target_path = File.join(HOME, ".#{target_name}")
-
-  puts "Processing: #{file}"
-
-  if File.exist?(target_path)
-    if File.identical?(file, target_path)
-      puts "  identical ~/.#{target_name}"
-    elsif replace_all
-      replace_file(file)
-    else
-      handle_existing_file(file, target_name)
-    end
-  else
-    link_file(file)
-  end
-end
-
-def handle_existing_file(file, target_name)
-  print "  overwrite ~/.#{target_name}? [ynaq] "
-  case $stdin.gets.chomp
-  when 'a'
-    replace_file(file)
-    true
-  when 'y'
-    replace_file(file)
-    false
-  when 'q'
-    exit
-  else
-    puts "  skipping ~/.#{target_name}"
-    false
-  end
-end
-
-def replace_file(file)
-  target_name = file.delete_prefix('.').sub(/\.erb$/, '')
-  FileUtils.rm_rf(File.join(HOME, ".#{target_name}"))
-  link_file(file)
-end
-
-def link_file(file)
-  target_name = file.delete_prefix('.').sub(/\.erb$/, '')
-
-  target_path = File.join(HOME, ".#{target_name}")
-  FileUtils.mkdir_p(File.dirname(target_path))
-
-  if file.end_with?('.erb')
-    puts "  generating ~/.#{target_name}"
-    File.write(target_path, ERB.new(File.read(file)).result(binding))
-  else
-    puts "  linking ~/.#{target_name}"
-    FileUtils.ln_sf(File.expand_path(file), target_path)
-  end
-end
-
-# Load environment variables from private files
-# Used to populate ERB templates with private values
-def preload_private_environment
-  # Load synced private config (from private-dotfiles)
-  load_env_from_file(File.join(HOME, '.privaterc'))
-  # Load machine-local settings (not tracked in git)
-  load_env_from_file(File.join(HOME, '.localrc'))
-end
-
-def load_env_from_file(file_path)
-  return unless File.exist?(file_path)
-
-  File.read(file_path).scan(/^export\s+([\w_]+)=["']?([^"'\n]+)["']?$/) do |key, value|
-    ENV[key] = value
-  end
-end
-
 # Ensure GPG_SIGNING_KEY is set, auto-detecting or prompting if needed
 def ensure_gpg_signing_key
   return if ENV['GPG_SIGNING_KEY'] && !ENV['GPG_SIGNING_KEY'].empty?
@@ -191,7 +221,10 @@ def prompt_for_gpg_key(keys)
   end
 
   print "  Select key [1]: "
-  choice = $stdin.gets.chomp
+  choice = $stdin.gets
+  return unless choice
+
+  choice = choice.chomp
   choice = '1' if choice.empty?
 
   index = choice.to_i - 1
@@ -206,6 +239,7 @@ end
 def save_gpg_key_to_localrc(key)
   # Use .localrc for machine-specific settings (not tracked in git)
   localrc_path = File.join(HOME, '.localrc')
+  abort 'Refusing to write through a linked .localrc' if File.symlink?(localrc_path)
   content = File.exist?(localrc_path) ? File.read(localrc_path) : ''
 
   if content.match?(/^export GPG_SIGNING_KEY=/)
@@ -214,8 +248,11 @@ def save_gpg_key_to_localrc(key)
     content += "\nexport GPG_SIGNING_KEY=\"#{key}\"\n"
   end
 
-  File.write(localrc_path, content)
-  File.chmod(0o600, localrc_path)
+  Tempfile.create('.localrc-', HOME) do |file|
+    file.write(content)
+    file.close
+    File.rename(file.path, localrc_path)
+  end
   puts "  ✅ Saved GPG_SIGNING_KEY=#{key} to ~/.localrc"
-  puts "  ℹ️  Run 'REPLACE_ALL=true rake install' to regenerate ~/.gitconfig with the new key."
+  puts "  ℹ️  Run 'rake gitconfig' to regenerate ~/.gitconfig with the new key."
 end

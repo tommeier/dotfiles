@@ -5,6 +5,7 @@
 # Core Shell & Terminal
 # =============================================================================
 brew "zsh"
+brew "zsh-autocomplete"
 brew "zsh-autosuggestions"
 brew "zsh-completions"
 brew "zsh-syntax-highlighting"
@@ -47,6 +48,8 @@ brew "yq"                      # YAML processor
 # =============================================================================
 # Development Tools
 # =============================================================================
+brew "bats-core"
+brew "shellcheck"
 brew "curl"
 brew "wget"
 brew "openssl"

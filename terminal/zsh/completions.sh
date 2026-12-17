@@ -4,7 +4,7 @@
 if [ -f "$BREW_PREFIXED/share/zsh-autocomplete/zsh-autocomplete.plugin.zsh" ]; then
     source "$BREW_PREFIXED/share/zsh-autocomplete/zsh-autocomplete.plugin.zsh"
 else
-  echo '[dotfiles] Please install zsh-completions: brew install git zsh zsh-autocomplete'
+  echo '[dotfiles] Install zsh-autocomplete with brew install zsh-autocomplete'
 fi
 
 # https://github.com/marlonrichert/zsh-autocomplete/issues/752
@@ -12,5 +12,5 @@ zstyle -e ':completion:*:directories' fake '[[ -z $PREFIX$SUFFIX || -d $PREFIX$S
 zstyle ':completion:*:directories' sort no
 
 +autocomplete:recent-directories() {
-  typeset -ga reply=( $( ruby $HOME/.terminal/zsh/zsh_recent_directories.rb ) )
+  typeset -ga reply=( "${(@f)$(ruby "$HOME/.terminal/zsh/zsh_recent_directories.rb")}" )
 }

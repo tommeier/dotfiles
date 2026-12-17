@@ -24,8 +24,6 @@ source ~/.terminal/xcode_commands.sh
 source ~/.terminal/bash/bash_commands.sh
 source ~/.terminal/bash/completions.sh
 
-export TERM="xterm-256color"
-
 # =============================================================================
 # Local Configuration
 # =============================================================================
@@ -38,19 +36,6 @@ fi
 # =============================================================================
 if command -v mise &> /dev/null; then
   eval "$(mise activate bash)"
-fi
-
-# =============================================================================
-# Android Studio / React Native
-# =============================================================================
-# Java version managed by mise via .tool-versions
-if [ -z "${ANDROID_HOME+x}" ]; then
-  export ANDROID_HOME=$HOME/Library/Android/sdk
-  export PATH=$ANDROID_HOME/emulator:$PATH
-  export PATH=$ANDROID_HOME/tools:$PATH
-  export PATH=$ANDROID_HOME/tools/bin:$PATH
-  export PATH=$ANDROID_HOME/platform-tools:$PATH
-  export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
 fi
 
 # =============================================================================
