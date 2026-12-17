@@ -10,7 +10,8 @@
 #   clean-disk --keep-days 30         # keep more Codex session history (default 14)
 #   clean-disk --sessions-cap-gb 20   # AGGRESSIVE opt-in, off by default: after the age
 #                                     # prune, delete oldest sessions until they fit N GB
-#   clean-disk --stale-days 30        # purge worktrees untouched this long, even dirty (default 14)
+#   clean-disk --purge-stale          # also discard old local edits and unpushed worktrees
+#   clean-disk --stale-days 30        # age for --purge-stale (default 14, minimum 7)
 #   clean-disk --no-caches            # keep app caches (cleaned by default on --run)
 #   clean-disk --run --volumes        # also delete named task-pattern docker volumes
 #
@@ -23,6 +24,7 @@ set -euo pipefail
 
 KEEP_DAYS=14
 STALE_DAYS=14
+PURGE_STALE=false
 SESSIONS_CAP_GB=0 # 0 = cap off; only --sessions-cap-gb N enables the aggressive tier
 RUN=false
 VOLUMES=false
@@ -33,10 +35,13 @@ while [[ $# -gt 0 ]]; do
     --volumes) VOLUMES=true ;;
     --no-caches) CACHES=false ;;
     --keep-days) KEEP_DAYS="$2"; shift ;;
-    --stale-days) STALE_DAYS="$2"; shift ;;
+    --purge-stale) PURGE_STALE=true ;;
+    --stale-days)
+      [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive --stale-days value" >&2; exit 1; }
+      STALE_DAYS="$2"; shift ;;
     --sessions-cap-gb) SESSIONS_CAP_GB="$2"; shift ;;
     -h|--help) sed -n '3,/^$/p' "$0"; exit 0 ;;
-    *) echo "usage: clean-disk [--run] [--volumes] [--no-caches] [--keep-days N] [--stale-days N] [--sessions-cap-gb N]" >&2; exit 1 ;;
+    *) echo "usage: clean-disk [--run] [--volumes] [--no-caches] [--keep-days N] [--purge-stale] [--stale-days N] [--sessions-cap-gb N]" >&2; exit 1 ;;
   esac
   shift
 done
@@ -124,109 +129,110 @@ cap_sessions() {
 cap_sessions
 
 # --- Stale AI git worktrees -------------------------------------------------
-# Removes a worktree when it is clean, its HEAD is on a remote, and it has not
-# been touched in 24h. On top of that, a worktree whose newest file (outside
-# .git) is older than --stale-days is purged even when dirty or unpushed.
-# Staleness is judged by tree mtime, not commit age — a branch updated from
-# another worktree makes the last commit look fresh while the tree itself sat
-# idle for months. A tree with any file touched in the last 7 days is never
-# purged, whatever --stale-days says.
+# Only Git may remove a checkout. The optional stale purge can discard edits,
+# so keep it out of unattended runs and honour locks and operations even then.
 section "🌳 Stale git worktrees (~/src/**/.worktrees, **/.claude/worktrees)"
-STALE_GUARD_DAYS=$STALE_DAYS
-[[ $STALE_GUARD_DAYS -lt 7 ]] && STALE_GUARD_DAYS=7
-STALE_CUTOFF=$(date -v-"${STALE_GUARD_DAYS}"d '+%Y-%m-%dT%H:%M:%S')
-NOW_EPOCH=$(date +%s)
-WT_DEL=0 WT_DEL_KB=0 WT_KEEP=0 WT_FAIL=0
-while IFS= read -r base; do
-  for wt in "$base"/*/; do
-    wt="${wt%/}"
-    [[ -d $wt ]] || continue
-    if [[ $wt == "$HOME/src/extraordinary-money/xmo_pr_refresh" ]]; then
-      echo "  ⏭️ skip (protected — /pr-refresh owns it): $wt"
-      WT_KEEP=$((WT_KEEP + 1))
-      continue
-    fi
-    # Require $wt/.git (worktrees carry a .git file): `git -C` alone would
-    # discover a parent repo by walking up and misclassify — or worse, purge —
-    # a plain directory that was never a worktree.
-    if [[ ! -e $wt/.git ]] || ! git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
-      # Aborted worktree creations leave dirs holding no files at all (just
-      # empty scaffolding like .tmp/) — unambiguous garbage, remove them.
-      if [[ -z $(find "$wt" -type f -print -quit 2>/dev/null) ]]; then
-        if $RUN; then
-          rm -rf "$wt" 2>/dev/null || true
-          echo "  🗑️ removed (empty husk): $wt"
-        else
-          echo "  🔍 would remove (empty husk): $wt"
-        fi
-        WT_DEL=$((WT_DEL + 1))
-      else
-        echo "  ⏭️ skip (not a worktree): $wt"
-        WT_KEEP=$((WT_KEEP + 1))
-      fi
-      continue
-    fi
-    reason=""
-    [[ -n $(git -C "$wt" status --porcelain 2>/dev/null | head -1) ]] && reason="dirty"
-    if [[ -z $reason ]]; then
-      idx="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)/index"
-      [[ -f $idx && -n $(find "$idx" -mtime -1 2>/dev/null) ]] && reason="active <24h"
-    fi
-    if [[ -z $reason ]]; then
-      git -C "$wt" branch -r --contains HEAD 2>/dev/null | grep -q . ||
-        reason="HEAD not on any remote"
-    fi
-    kb=$({ du -sk "$wt" 2>/dev/null || true; } | awk '{print $1+0}')
-    stale=""
-    if [[ $reason == "dirty" || $reason == "HEAD not on any remote" ]]; then
-      [[ -z $(find "$wt" -type f -not -path '*/.git/*' -newermt "$STALE_CUTOFF" -print -quit 2>/dev/null) ]] &&
-        stale=1
-    fi
-    if [[ -n $stale ]]; then
-      ref=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
-      age=$(git -C "$wt" log -1 --format=%cr 2>/dev/null || echo '?')
-      newest=$({ find "$wt" -type f -not -path '*/.git/*' -print0 2>/dev/null |
-        xargs -0 stat -f %m 2>/dev/null || true; } | sort -n | tail -1)
-      touch_age='?'
-      [[ -n $newest ]] && touch_age="$(((NOW_EPOCH - newest) / 86400))d ago"
-      detail="$(human "$kb"), $ref, last commit $age, last touch $touch_age"
+[[ $STALE_DAYS -ge 7 ]] || STALE_DAYS=7
+STALE_CUTOFF=$(date -v-"${STALE_DAYS}"d '+%Y-%m-%dT%H:%M:%S')
+RECENT_CUTOFF=$(date -v-7d '+%Y-%m-%dT%H:%M:%S')
+WT_DEL=0 WT_DEL_KB=0 WT_FAIL=0
+CALLER_DIR=$(pwd -P)
+
+inspect_worktree() {
+  local wt="$1" dir common marker hit changes remote reason="" kb
+  local remove_args=(worktree remove)
+  if [[ -L "$wt" || "$CALLER_DIR/" == "$wt/"* || "$wt" == "$HOME/src/extraordinary-money/xmo_pr_refresh" ]]; then
+    echo "  ⏭️ skip (protected): $wt"
+    return
+  fi
+  if [[ ! -f "$wt/.git" || -L "$wt/.git" ]]; then
+    # A failed checkout can leave only empty directories. Never recurse with
+    # rm here. A symlink, socket, unreadable entry or new file must survive.
+    if [[ ! -e "$wt/.git" ]] && hit=$(find "$wt" ! -type d -print -quit) && [[ -z "$hit" ]]; then
       if $RUN; then
-        repo=$(dirname "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)")
-        if git -C "$repo" worktree remove --force --force "$wt" 2>/dev/null || rm -rf "$wt" 2>/dev/null; then
-          git -C "$repo" worktree prune 2>/dev/null || true
-          echo "  🗑️ purged (stale ${STALE_DAYS}d, was $reason): $wt ($detail)"
-          WT_DEL=$((WT_DEL + 1)); WT_DEL_KB=$((WT_DEL_KB + kb))
-        else
-          echo "  ❌ FAILED (could not purge): $wt"
+        if ! find "$wt" -depth -type d -empty -delete || [[ -d "$wt" ]]; then
+          echo "  ❌ could not clear empty directories: $wt"
           WT_FAIL=$((WT_FAIL + 1))
+          return
         fi
+        echo "  🗑️ removed (empty husk): $wt"
       else
-        PROJ_KB=$((PROJ_KB + kb))
-        WT_DEL=$((WT_DEL + 1)); WT_DEL_KB=$((WT_DEL_KB + kb))
-        echo "  🔍 would purge (stale ${STALE_DAYS}d, was $reason): $wt ($detail)"
+        echo "  🔍 would remove (empty husk): $wt"
       fi
-    elif [[ -n $reason ]]; then
-      ref=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
-      age=$(git -C "$wt" log -1 --format=%cr 2>/dev/null || echo '?')
-      echo "  ⏭️ skip ($reason): $wt ($(human "$kb"), $ref, last commit $age)"
-      WT_KEEP=$((WT_KEEP + 1))
-    elif $RUN; then
-      repo=$(dirname "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)")
-      if git -C "$repo" worktree remove "$wt" 2>/dev/null; then
-        git -C "$repo" worktree prune 2>/dev/null || true
-        echo "  🗑️ removed: $wt ($(human "$kb"))"
-        WT_DEL=$((WT_DEL + 1)); WT_DEL_KB=$((WT_DEL_KB + kb))
-      else
-        echo "  ❌ FAILED (git refused, likely untracked files): $wt"
-        WT_FAIL=$((WT_FAIL + 1))
-      fi
+      WT_DEL=$((WT_DEL + 1))
     else
-      PROJ_KB=$((PROJ_KB + kb))
-      WT_DEL=$((WT_DEL + 1)); WT_DEL_KB=$((WT_DEL_KB + kb))
-      echo "  🔍 would remove: $wt ($(human "$kb"))"
+      echo "  ⏭️ skip (not a linked worktree): $wt"
+    fi
+    return
+  fi
+  if ! dir=$(git -C "$wt" rev-parse --absolute-git-dir) ||
+     ! common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir) ||
+     [[ "$dir" != "$common"/worktrees/* || ! -f "$dir/gitdir" || "$(<"$dir/gitdir")" != "$wt/.git" ]]; then
+    echo "  ⏭️ skip (unverified worktree): $wt"
+    return
+  fi
+  for marker in locked index.lock MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply BISECT_START sequencer; do
+    if [[ -e "$dir/$marker" ]]; then
+      echo "  ⏭️ skip ($marker): $wt"
+      return
     fi
   done
-done < <(find "$HOME/src" -maxdepth 4 -type d \( -name .worktrees -o -path '*/.claude/worktrees' \) 2>/dev/null)
+  if [[ ! -f "$dir/index" ]] || ! hit=$(find "$dir/index" -mtime -1 -print) || [[ -n "$hit" ]]; then
+    echo "  ⏭️ skip (active or missing index): $wt"
+    return
+  fi
+  if ! hit=$(find "$wt" -mindepth 1 \( \( -name .git ! -path "$wt/.git" \) -o \
+      \( ! -type d -newermt "$RECENT_CUTOFF" \) \) -print -quit) || [[ -n "$hit" ]]; then
+    echo "  ⏭️ skip (recent files, nested checkout or unreadable path): $wt"
+    return
+  fi
+  if ! changes=$(git --no-optional-locks -C "$wt" status --porcelain --untracked-files=normal --ignore-submodules=none) ||
+     ! remote=$(git -C "$wt" for-each-ref --contains=HEAD --count=1 --format='%(refname)' refs/remotes); then
+    echo "  ⏭️ skip (cannot verify status): $wt"
+    return
+  fi
+  if [[ -n "$changes" ]]; then
+    reason="dirty"
+  elif [[ -z "$remote" ]]; then
+    reason="HEAD not on any remote"
+  fi
+  if [[ -n "$reason" ]]; then
+    if ! $PURGE_STALE || ! hit=$(find "$wt" ! -type d -newermt "$STALE_CUTOFF" -print -quit) || [[ -n "$hit" ]]; then
+      echo "  ⏭️ skip ($reason): $wt"
+      return
+    fi
+    if [[ -z "$remote" ]] && ! git -C "$wt" symbolic-ref -q HEAD >/dev/null; then
+      echo "  ⏭️ skip (unpublished detached HEAD): $wt"
+      return
+    fi
+    remove_args+=(--force)
+    reason=" (stale ${STALE_DAYS}d, $reason)"
+  fi
+  kb=$(du -sk "$wt" | awk '{print $1+0}') || return 0
+  if $RUN; then
+    if ! git --git-dir="$common" "${remove_args[@]}" -- "$wt"; then
+      echo "  ❌ Git refused to remove: $wt"
+      WT_FAIL=$((WT_FAIL + 1))
+      return
+    fi
+    echo "  🗑️ removed$reason: $wt ($(human "$kb"))"
+  else
+    PROJ_KB=$((PROJ_KB + kb))
+    echo "  🔍 would remove$reason: $wt ($(human "$kb"))"
+  fi
+  WT_DEL=$((WT_DEL + 1))
+  WT_DEL_KB=$((WT_DEL_KB + kb))
+}
+
+WT_TOTAL=0
+while IFS= read -r -d '' base; do
+  for wt in "$base"/*/; do
+    [[ -d "$wt" ]] || continue
+    WT_TOTAL=$((WT_TOTAL + 1))
+    inspect_worktree "${wt%/}"
+  done
+done < <(find "$HOME/src" -maxdepth 4 -type d \( -name .worktrees -o -path '*/.claude/worktrees' \) -print0 2>/dev/null)
+WT_KEEP=$((WT_TOTAL - WT_DEL - WT_FAIL))
 if $RUN; then
   echo "  Σ deleted $WT_DEL ($(human "$WT_DEL_KB")) · kept $WT_KEEP · failed $WT_FAIL"
 else

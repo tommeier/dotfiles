@@ -91,20 +91,23 @@ Configure project root directories in `terminal/completion_scripts/project_compl
 
 ### Disk Cleanup
 
-`clean-disk` reclaims disk from the usual suspects: Codex session logs
-(age-pruned; an optional `--sessions-cap-gb N` tier for emergencies deletes
-oldest-first to a size cap), stale AI git worktrees (untouched
-≥14 days — even dirty/unpushed; anything touched in the last 7 days is always
-kept), the pnpm store, docker leftovers, DerivedData, and app caches.
+`clean-disk` reclaims space from old Codex session logs, stale Git worktrees, the pnpm store,
+Docker, Xcode DerivedData and app caches. Use `--sessions-cap-gb N` for an optional log size cap.
 
 ```bash
-clean-disk          # dry-run: shows what would go + projected reclaim
-clean-disk --run    # actually delete
-clean-disk --help   # all flags (--stale-days, --sessions-cap-gb, --no-caches, --volumes)
+clean-disk                   # preview removals and estimated space
+clean-disk --run             # apply normal cleanup
+clean-disk --purge-stale     # preview the optional worktree purge
+clean-disk --help
 ```
 
-Schedule it for Mon + Thu 12:30 (watch one manual `--run` first — the first
-aggressive pass deletes a lot):
+Normal runs only remove clean linked worktrees with a remote copy, an index at least a day old
+and no files touched in the last seven days. `--run --purge-stale` can **discard uncommitted edits**
+and remove worktrees on unpublished branches after 14 days of inactivity. Set `--stale-days N`
+to adjust that threshold (minimum seven days). Locks, unfinished Git operations, nested checkouts
+and unpublished detached commits stay protected.
+
+To run normal cleanup on Mondays and Thursdays at 12:30, check a manual run first.
 
 ```bash
 rake launchd
