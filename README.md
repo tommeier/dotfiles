@@ -118,11 +118,34 @@ This copies `launchd/au.xmo.clean-disk.plist` into `~/Library/LaunchAgents`
 
 | Command | Description |
 |---------|-------------|
-| `sup` / `startup` | Switch to default branch (or main worktree), fetch all remotes, prune, update default branch, clean up merged worktrees/branches. Skips the switch with a loud error if the current worktree is dirty. |
-| `remote_sup` | Same as above, plus removes merged remote branches |
+| `sup` / `startup` | Fetch and prune, fast-forward the default branch from origin, then remove merged local worktrees and branches. |
+| `sup --dry-run` / `sup -n` | Preview from the last fetch. `SUP_DRY_RUN=1 sup` also works. |
+| `sup --audit [PATH ...]` | Preview one or more clones with file status, detached and unfinished work, stash IDs and local names sharing a commit. |
+| `remote_sup` | Also delete merged branches on GitHub origin. Preview with `remote_sup --dry-run`. |
 | `lg` | Open lazygit |
 | `gcob` | Fuzzy checkout branch (fzf + git) |
 | `glog` | Fuzzy search git log (fzf + git) |
+
+From the parent directory, run `sup --audit xmo xmo_2 xmo_3` to check three clones together.
+Both previews leave the shell, checkouts and refs alone. A later `sup` fetches first, so the result can change.
+Stashes are never dropped. Sharing a commit is a review hint and never a reason to delete a branch.
+
+`sup` returns a clean checkout to the default branch, or changes into its existing worktree.
+Dirty and detached checkouts stay put. It keeps locked worktrees, unfinished operations, nested
+repositories, branches still published on a remote and new branches with only a creation reflog
+entry in the last 24 hours. Git's normal ignore rules apply to local files. Lock a worktree
+with `git worktree lock PATH` to keep its ignored data.
+
+Ancestry is checked against the fetched origin tip. Squashes require identical changes to paths,
+file modes and contents, with the affected files still matching upstream. `SUP_PATCH_ID_WINDOW`
+sets the number of recent non-merge commits to compare (500 by default, 0 disables squash checks).
+Unoccupied branches older than that window only get the ancestry check.
+
+`remote_sup` checks GitHub even during preview. It needs `gh` access to the default branch and all
+open pull requests. It excludes their heads and bases, occupied branches and protected names.
+A changed remote tip blocks the whole deletion batch. Other remotes are only fetched.
+
+The helpers use Ruby's standard library. Run `bats test` to test with disposable repositories.
 
 ### Docker Shortcuts
 
