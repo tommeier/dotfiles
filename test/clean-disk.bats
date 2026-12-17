@@ -19,6 +19,7 @@ setup() {
     printf '#!/bin/sh\nexit 1\n' > "$HOME/bin/$name"
     chmod +x "$HOME/bin/$name"
   done
+  printf '#!/bin/sh\nexit 0\n' > "$HOME/bin/brew"
   cd "$repo" || return 1
   git init -q -b main
   echo data > tracked
@@ -93,6 +94,7 @@ exec "$REAL_GIT" "$@"
 MOCK
   chmod +x "$HOME/bin/git"
   run clean_disk --run --purge-stale
+  [ "$status" = 1 ]
   [[ $output == *"failed 1"* ]]
   [ -f "$base/refuse/precious" ]
 }
@@ -290,4 +292,109 @@ MOCK
     [ -f "$validation/$provider/plugin" ]
     [ ! -d "$HOME/.cache/buildkite" ]
   done
+}
+
+@test "reject invalid options before touching even one old session" {
+  mkdir -p "$HOME/.codex/sessions" "$HOME/.codex/archived_sessions"
+  touch -t 202001011200 "$HOME/.codex/sessions/old"
+  touch -t "$(date -v-60H +%Y%m%d%H%M)" "$HOME/.codex/archived_sessions/recent"
+  run ! clean_disk --run --keep-days 1
+  run ! clean_disk --run --keep-days 2
+  run ! clean_disk --run --keep-days
+  run ! clean_disk --run --sessions-cap-gb 1+1
+  run ! clean_disk --run --stale-days 6
+  [ -f "$HOME/.codex/sessions/old" ]
+  clean_disk --run --keep-days 3
+  [ ! -e "$HOME/.codex/sessions/old" ]
+  [ -f "$HOME/.codex/archived_sessions/recent" ]
+}
+
+@test "pnpm cannot redirect cleanup to a project, a broad directory or a linked store" {
+  mkdir -p "$HOME/Library/pnpm" "$HOME/Library/Caches" "$HOME/.cache/terraform-plugins"
+  touch "$HOME/.cache/terraform-plugins/precious"
+  ln -s "$HOME/.cache/terraform-plugins" "$HOME/Library/pnpm/store"
+  ln -s "$HOME/.cache/terraform-plugins" "$HOME/Library/Caches/Google"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nprintf "%%s\\\\n" "$STORE"\n' > "$HOME/bin/pnpm"
+  export STORE
+  for STORE in "$HOME" "$repo" "$HOME/Library/pnpm/store" "$HOME/Library/pnpm/store/.." "$HOME/.cache/terraform-plugins"; do
+    run "$BATS_TEST_DIRNAME/../bin/clean-disk" --run --quick
+    [ "$status" = 0 ]
+    [[ "$output" == *"skipped unrecognised pnpm"* ]]
+    [ -f "$HOME/.cache/terraform-plugins/precious" ]
+    [ -f "$repo/tracked" ]
+    [ -L "$HOME/Library/pnpm/store" ]
+  done
+}
+
+@test "preview identifies stopped-only volumes and prune output is compact unless verbose" {
+  cat > "$HOME/bin/docker" <<'MOCK'
+#!/bin/sh
+case "$*" in
+  'container ls -aq') echo abc ;;
+  'container inspect '*) printf 'running shared\nexited shared stopped-only\n' ;;
+  'builder prune '*) printf 'hundreds-of-layers\nTotal: 42 MB\n' ;;
+esac
+MOCK
+  run clean_disk --quick
+  [ "$status" = 0 ]
+  [[ "$output" == *"stopped-only"* && "$output" != *"shared"* ]]
+  run clean_disk --run
+  [ "$status" = 0 ]
+  [[ "$output" == *"42 MB"* && "$output" != *"hundreds-of-layers"* ]]
+  run clean_disk --run --verbose
+  [[ "$output" == *"hundreds-of-layers"* ]]
+}
+
+@test "cleanup continues after failures, reports residual size and exits non-zero" {
+  cache_fixture
+  printf '#!/bin/sh\ncase "$*" in "builder prune "*) exit 9;; esac\n' > "$HOME/bin/docker"
+  printf '#!/bin/sh\nexit 9\n' > "$HOME/bin/brew"
+  cat > "$HOME/bin/rm" <<'MOCK'
+#!/bin/sh
+case "$*" in *Google) exit 1;; esac
+exec /bin/rm "$@"
+MOCK
+  chmod +x "$HOME/bin/rm"
+  run "$BATS_TEST_DIRNAME/../bin/clean-disk" --quick --run
+  [ "$status" = 1 ]
+  [[ "$output" == *"Docker builder prune"*"1.0 MiB remaining"*"Homebrew cleanup"*"3 failures"* ]]
+  [ -d "$HOME/Library/Caches/Google" ]
+  [ ! -d "$HOME/Library/pnpm/store" ]
+}
+
+@test "the size cap handles newlines and leaves recent files and links intact" {
+  local sessions="$HOME/.codex/sessions"
+  mkdir -p "$sessions"
+  # Simulate a full store without allocating a gigabyte.
+  cat > "$HOME/bin/du" <<'MOCK'
+#!/bin/sh
+case "$2" in
+  */.codex/sessions) echo 1048577 ;;
+  *) exec /usr/bin/du "$@" ;;
+esac
+MOCK
+  chmod +x "$HOME/bin/du"
+  echo file > "$sessions/"$'old\nfile'
+  touch -t "$(date -v-5d +%Y%m%d%H%M)" "$sessions/"$'old\nfile'
+  touch "$sessions/old" "$sessions/new"
+  ln -s "$repo/tracked" "$sessions/link"
+  run clean_disk --quick --sessions-cap-gb 1
+  [ "$status" = 0 ]
+  [[ "$output" == *"delete 1 file,"* ]]
+  [ -f "$sessions/"$'old\nfile' ]
+  clean_disk --quick --run --sessions-cap-gb 1
+  [ ! -f "$sessions/"$'old\nfile' ]
+  [ -f "$sessions/old" ] && [ -f "$sessions/new" ]
+  [ -L "$sessions/link" ] && [ -f "$repo/tracked" ]
+}
+
+@test "a linked Codex parent cannot redirect age or size cleanup" {
+  mkdir -p "$HOME/elsewhere/sessions"
+  ln -s "$HOME/elsewhere" "$HOME/.codex"
+  touch -t 202001011200 "$HOME/elsewhere/sessions/old"
+  run clean_disk --quick --run --sessions-cap-gb 1
+  [ "$status" = 0 ]
+  [[ "$output" == *"skipped linked log directory"* ]]
+  [ -f "$HOME/elsewhere/sessions/old" ]
 }

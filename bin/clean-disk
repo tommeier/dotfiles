@@ -6,10 +6,11 @@
 #
 # Preview by default. Pass --run to delete.
 #   clean-disk                        # report what would be removed
+#   clean-disk --run --verbose        # show all Docker prune output
 #   clean-disk --quick                # skip Docker sizes, simulator and cache reports
 #   clean-disk --run                  # remove it
 #   clean-disk --quick --run          # also skip sizing caches before deleting them
-#   clean-disk --keep-days 30         # keep more Codex session history (default 14)
+#   clean-disk --keep-days 30         # keep more Codex session history (default 14, minimum 3)
 #   clean-disk --sessions-cap-gb 20   # AGGRESSIVE opt-in, off by default: after the age
 #                                     # prune, delete oldest sessions until they fit N GB
 #   clean-disk --purge-stale          # also discard old local edits and unpushed worktrees
@@ -36,23 +37,40 @@ RUN=false
 VOLUMES=false
 CACHES=true
 QUICK=false
+VERBOSE=false
+FAILURES=0 WARNINGS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --run) RUN=true ;;
     --quick) QUICK=true ;;
+    --verbose) VERBOSE=true ;;
     --volumes) VOLUMES=true ;;
     --no-caches) CACHES=false ;;
-    --keep-days) KEEP_DAYS="$2"; shift ;;
     --purge-stale) PURGE_STALE=true ;;
-    --stale-days)
-      [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive --stale-days value" >&2; exit 1; }
-      STALE_DAYS="$2"; shift ;;
-    --sessions-cap-gb) SESSIONS_CAP_GB="$2"; shift ;;
+    --keep-days|--stale-days|--sessions-cap-gb)
+      case "$1" in
+        --keep-days) min=3 ;;
+        --stale-days) min=7 ;;
+        --sessions-cap-gb) min=0 ;;
+      esac
+      if [[ ! ${2:-} =~ ^(0|[1-9][0-9]{0,8})$ ]] || (( $2 < min )); then
+        printf 'Expected %s to be a whole number of at least %s.\n' "$1" "$min" >&2
+        exit 1
+      fi
+      case "$1" in
+        --keep-days) KEEP_DAYS=$2 ;;
+        --stale-days) STALE_DAYS=$2 ;;
+        --sessions-cap-gb) SESSIONS_CAP_GB=$2 ;;
+      esac
+      shift ;;
     -h|--help) sed -n '3,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
-    *) echo "usage: clean-disk [--quick] [--run] [--volumes] [--no-caches] [--keep-days N] [--purge-stale] [--stale-days N] [--sessions-cap-gb N]" >&2; exit 1 ;;
+    *) echo "usage: clean-disk [--quick] [--verbose] [--run] [--volumes] [--no-caches] [--keep-days N] [--purge-stale] [--stale-days N] [--sessions-cap-gb N]" >&2; exit 1 ;;
   esac
   shift
 done
+
+# ~/.bin is a symlink to the dotfiles bin directory.
+BIN_DIR=$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 SECONDS=0
 FANCY=false
@@ -90,6 +108,9 @@ progress() {
 
 note() { printf '  %s%s%s\n' "$1" "$2" "$RESET"; }
 
+warn() { WARNINGS=$((WARNINGS + 1)); note "$AMBER" "warning: $1" >&2; }
+fail() { FAILURES=$((FAILURES + 1)); note "$RED" "failed: $1" >&2; }
+
 START_FREE=$(free_kb)
 MODE=PREVIEW MODE_COLOUR=$CYAN
 if $RUN; then MODE=APPLY MODE_COLOUR=$AMBER; fi
@@ -101,16 +122,24 @@ $VOLUMES && note "$AMBER" "Named task volumes are eligible."
 
 # The pnpm store is usually the slowest directory to measure. Only overlap
 # read-only sizing with the preview. Apply resolves the store at point of use.
+# Never pass an arbitrary path supplied by a project or a broken shim to rm.
 pnpm_store() {
-  local store
-  store=$(pnpm store path 2>/dev/null) || store=""
-  [[ -d $store ]] || store="$HOME/Library/pnpm/store"
-  printf '%s\n' "$store"
+  local store root
+  if ! store=$(pnpm store path 2>/dev/null); then
+    store="$HOME/Library/pnpm/store"
+  fi
+  for root in "$HOME/Library/pnpm/store" "$HOME/.local/share/pnpm/store" "$HOME/.pnpm-store"; do
+    if [[ $store == "$root" || ( $store == "$root/"* && ${store#"$root/"} =~ ^v[0-9]+$ ) ]]; then
+      [[ ! -e $store || ( -d $store && $(cd -P -- "$store" && pwd -P) == "$store" ) ]] || return 1
+      printf '%s\n' "$store"
+      return 0
+    fi
+  done
+  return 1
 }
 
 if ! $RUN; then
-  store=$(pnpm_store)
-  exec 7< <(size_kb "$store")
+  if store=$(pnpm_store); then exec 7< <(size_kb "$store"); else store=""; fi
 fi
 
 # --- Old Codex session transcripts -----------------------------------------
@@ -118,9 +147,17 @@ LOG_KB=0
 prune_files() {
   local label="$1" dir="$2" days="$3"
   [[ -d $dir ]] || return 0
+  if [[ $(cd -P -- "$dir" && pwd -P) != "$dir" ]]; then
+    warn "skipped linked log directory $dir"
+    return
+  fi
   local stats count kb files=files
-  stats=$(find "$dir" -type f -mtime +"$days" -exec stat -f %z {} + |
+  if ! stats=$(find "$dir" -type f -mtime +"$days" -exec stat -f %z {} + |
     awk '{s+=$1} END {printf "%d %d\n", NR, (s+1023)/1024}')
+  then
+    fail "cannot measure $label files"
+    return
+  fi
   read -r count kb <<< "$stats"
   if (( count == 1 )); then files="file"; fi
   printf '  %10s  %s (%s %s older than %sd)\n' "$(human "$kb")" "$label" "$count" "$files" "$days"
@@ -129,7 +166,7 @@ prune_files() {
     if find "$dir" -type f -mtime +"$days" -delete; then
       note "$GREEN" "removed"
     else
-      note "$RED" "some files could not be removed"
+      fail "could not remove all $label files"
     fi
     find "$dir" -mindepth 1 -type d -empty -delete 2>/dev/null || true
   fi
@@ -148,39 +185,30 @@ prune_files ".tmp" "$HOME/.codex/.tmp" 3
 # sqlite, ...) is ever touched. Prefer tightening --keep-days first.
 cap_sessions() {
   local dir="$HOME/.codex/sessions"
-  [[ -d $dir ]] || return 0
+  [[ -d $dir && $(cd -P -- "$dir" && pwd -P) == "$dir" ]] || return 0
   local total_kb
   total_kb=$(size_kb "$dir")
   note "$DIM" "All sessions $(human "$total_kb")"
   [[ $SESSIONS_CAP_GB -gt 0 ]] || return 0
   local cap_kb=$((SESSIONS_CAP_GB * 1048576))
-  local now aged_cutoff keep_cutoff n=0 freed_kb=0 mtime bytes path
-  now=$(date +%s)
-  # Dry-run: skip what the age prune already claims. find -mtime +N truncates
-  # age to whole days (matches only >=N+1d), so mirror that exactly or files
-  # sitting in the boundary day get attributed to a prune that won't take them.
-  aged_cutoff=$((now - (KEEP_DAYS + 1) * 86400))
-  keep_cutoff=$((now - 3 * 86400))         # never delete files younger than 3 days
-  while IFS=' ' read -r mtime bytes path; do
-    if ! $RUN && [[ $mtime -lt $aged_cutoff ]]; then
-      total_kb=$((total_kb - bytes / 1024))
-      continue
-    fi
-    [[ $((total_kb - freed_kb)) -le $cap_kb ]] && break
-    [[ $mtime -ge $keep_cutoff ]] && break # oldest first: the rest are younger
-    if $RUN; then rm -f "$path" 2>/dev/null || continue; fi
-    n=$((n + 1)); freed_kb=$((freed_kb + bytes / 1024))
-  done < <({ find "$dir" -type f -print0 2>/dev/null | xargs -0 stat -f '%m %z %N' 2>/dev/null || true; } | sort -n)
-  if [[ $((total_kb - freed_kb)) -gt $cap_kb && $n -eq 0 ]]; then
-    note "$AMBER" "sessions: $(human "$total_kb") over ${SESSIONS_CAP_GB}G cap — nothing old enough to delete (<3d kept)"
-  elif $RUN && [[ $n -gt 0 ]]; then
+  local n freed_kb stats files=files
+  if ! stats=$(ruby "$BIN_DIR/../terminal/session_cap.rb" "$dir" "$total_kb" "$cap_kb" "$KEEP_DAYS" "$RUN"); then
+    fail "could not apply the session cap"
+    return
+  fi
+  read -r n freed_kb total_kb <<< "$stats"
+  if (( n == 1 )); then files="file"; fi
+  if $RUN && (( n > 0 )); then
     find "$dir" -mindepth 1 -type d -empty -delete 2>/dev/null || true
     total_kb=$(size_kb "$dir")
-    note "$GREEN" "sessions: capped to $(human "$total_kb") (deleted $n files, $(human "$freed_kb"))"
-  elif [[ $n -gt 0 ]]; then
+    note "$GREEN" "sessions: $(human "$total_kb") left (deleted $n $files, $(human "$freed_kb"))"
+  elif (( n > 0 )); then
     LOG_KB=$((LOG_KB + freed_kb))
-    note "$CYAN" "sessions: would cap to $(human "$((total_kb - freed_kb))") (delete $n files, $(human "$freed_kb"))"
-  else
+    note "$CYAN" "sessions: would leave $(human "$total_kb") (delete $n $files, $(human "$freed_kb"))"
+  fi
+  if (( total_kb > cap_kb )); then
+    warn "sessions over ${SESSIONS_CAP_GB}G cap after keeping recent files"
+  elif (( n == 0 )); then
     note "$GREEN" "sessions: $(human "$total_kb") within ${SESSIONS_CAP_GB}G cap"
   fi
 }
@@ -190,14 +218,10 @@ cap_sessions
 # Only Git may remove a checkout. The optional stale purge can discard edits,
 # so keep it out of unattended runs and honour locks and operations even then.
 section "🌳" "Stale Git worktrees"
-[[ $STALE_DAYS -ge 7 ]] || STALE_DAYS=7
 STALE_CUTOFF=$(date -v-"${STALE_DAYS}"d '+%Y-%m-%dT%H:%M:%S')
 RECENT_CUTOFF=$(date -v-7d '+%Y-%m-%dT%H:%M:%S')
 WT_DEL=0 WT_DEL_KB=0 WT_FAIL=0
 CALLER_DIR=$(pwd -P)
-# ~/.bin is a symlink to the dotfiles bin directory.
-BIN_DIR=$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-
 inspect_worktree() {
   local wt="$1" dir common marker hit changes remote reason="" kb tip nested
   local remove_args=(worktree remove)
@@ -319,6 +343,7 @@ while IFS= read -r -d '' base; do
 done < <(find "$HOME/src" -maxdepth 4 -type d \( -name .worktrees -o -path '*/.claude/worktrees' \) -print0 2>/dev/null)
 WT_KEEP=$((WT_TOTAL - WT_DEL - WT_FAIL))
 if $RUN; then
+  FAILURES=$((FAILURES + WT_FAIL))
   note "$BOLD" "deleted $WT_DEL ($(human "$WT_DEL_KB")) · kept $WT_KEEP · failed $WT_FAIL"
 else
   note "$BOLD" "would delete $WT_DEL ($(human "$WT_DEL_KB")) · kept $WT_KEEP"
@@ -333,6 +358,10 @@ clean_cache() {
   local dir="$1" label="$1" kb="" size=""
   [[ -d $dir ]] || return 0
   if $FANCY; then label="${dir/#"$HOME"/\~}"; fi
+  if [[ $(cd -P -- "$dir" && pwd -P) != "$dir" ]]; then
+    warn "skipped linked cache $label"
+    return
+  fi
   if $RUN; then
     if ! $QUICK; then
       progress "Measuring $label"
@@ -340,12 +369,13 @@ clean_cache() {
       size=" ($(human "$kb"))"
     fi
     progress "Removing $label"
-    if rm -rf "$dir"; then
+    if rm -rf -- "$dir"; then
       progress
       note "$GREEN" "removed: $label$size"
     else
       progress
-      note "$RED" "could not remove: $label"
+      kb=$(size_kb "$dir")
+      fail "could not remove $label ($(human "$kb") remaining)"
     fi
   else
     kb=${2:-$(size_kb "$dir")}
@@ -358,46 +388,93 @@ section "📦" "pnpm store and cache"
 CACHE_KB=0
 store_kb=""
 if $RUN; then
-  store=$(pnpm_store)
-else
+  store=$(pnpm_store) || store=""
+elif [[ -n $store ]]; then
   progress "Measuring pnpm store"
   read -r store_kb <&7
   exec 7<&-
   progress
 fi
 pnpm_cache="$HOME/Library/Caches/pnpm"
-if [[ ! -d $store && ! -d $pnpm_cache ]]; then note "$DIM" "nothing to clean"; fi
+if [[ -z $store ]]; then
+  warn "skipped unrecognised pnpm store path"
+elif [[ ! -d $store && ! -d $pnpm_cache ]]; then
+  note "$DIM" "nothing to clean"
+fi
 clean_cache "$store" "$store_kb"
 if [[ $store != "$pnpm_cache" ]]; then clean_cache "$pnpm_cache"; fi
 PNPM_KB=$CACHE_KB
 
 # --- Docker (stopped containers, dangling images, build cache, volumes) -----
-# Build cache is capped at 2GB. Anonymous dangling volumes are unused by
-# definition, so --run prunes them by default; --volumes additionally deletes
-# named task-pattern volumes (codex-*, pr<N>_*, wt-* — per-task compose stacks
-# leak one DB volume each). Active-project db volumes (the allowlist) and
-# every other named volume are always kept.
+docker_prune() {
+  local kind=$1
+  shift
+  if $VERBOSE; then
+    docker "$kind" prune -f "$@" || fail "Docker $kind prune"
+  elif ! docker "$kind" prune -f "$@" | awk -v kind="$kind" '
+    /^Total( reclaimed space)?:/ { print "  " kind "  " $0 }
+  '; then
+    fail "Docker $kind prune"
+  fi
+}
+
+# Pruning stopped containers can orphan volumes that are still attached at
+# preview time. Exclude volumes also attached to live containers.
+stopped_volumes() {
+  local ids format
+  ids=$(docker container ls -aq) || return 1
+  [[ -n $ids ]] || return 0
+  format='{{.State.Status}}{{range .Mounts}}{{if eq .Type "volume"}} {{.Name}}{{end}}{{end}}'
+  printf '%s\n' "$ids" | xargs docker container inspect --format "$format" |
+    awk '
+      { for (i=2; i<=NF; i++) {
+          if ($1 ~ /^(created|exited|dead)$/) stopped[$i]=1
+          else active[$i]=1
+      } }
+      END { for (v in stopped) if (!(v in active)) print v }
+    ' | sort
+}
+
 section "🐳" "Docker"
 if docker info >/dev/null 2>&1; then
   vol_pat='^(codex-|pr[0-9]+_|wt-)'
-  vol_keep='^(dataco-platform_postgres_data|dataco_postgres_data|quarterback_postgres_data)$'
-  anon=$(docker volume ls -q --filter dangling=true 2>/dev/null | grep -cE '^[0-9a-f]{64}$' || true)
-  task=$(docker volume ls --format '{{.Name}}' 2>/dev/null | grep -E "$vol_pat" | grep -cEv "$vol_keep" || true)
+  task_volumes=""
+  if names=$(docker volume ls --format '{{.Name}}'); then
+    task_volumes=$(printf '%s\n' "$names" | grep -E "$vol_pat" || true)
+  else
+    fail "listing Docker volumes"
+  fi
+  task=$(printf '%s\n' "$task_volumes" | awk 'NF { n++ } END {print n+0}')
   if $RUN; then
-    docker container prune -f || true
-    docker image prune -f || true
-    docker builder prune -f --max-used-space 2GB || true
-    docker volume prune -f || true # anonymous dangling only; named need --all
+    docker_prune container
+    docker_prune image
+    docker_prune builder --max-used-space 2GB
+    docker_prune volume
     if $VOLUMES; then
-      docker volume ls --format '{{.Name}}' 2>/dev/null | grep -E "$vol_pat" |
-        grep -Ev "$vol_keep" | xargs -n1 docker volume rm 2>/dev/null || true
+      while IFS= read -r volume; do
+        [[ -n $volume ]] || continue
+        docker volume rm "$volume" || fail "Docker volume $volume"
+      done <<< "$task_volumes"
     else
       note "$DIM" "named task-pattern volumes kept: $task (pass --volumes to delete)"
     fi
   else
-    if ! $QUICK; then docker system df 2>/dev/null || true; fi
-    note "$CYAN" "would run: docker container/image prune -f, builder prune --max-used-space 2GB"
-    note "$CYAN" "would prune $anon anonymous dangling volumes"
+    if ! $QUICK; then docker system df || warn "Docker size report unavailable"; fi
+    note "$CYAN" "would prune stopped containers, dangling images and build cache over 2 GB"
+    if dangling=$(docker volume ls -q --filter dangling=true); then
+      anon=$(printf '%s\n' "$dangling" | grep -cE '^[0-9a-f]{64}$' || true)
+      note "$CYAN" "$anon anonymous dangling volumes now (snapshot before container pruning)"
+    else
+      warn "cannot count dangling volumes"
+    fi
+    if stopped=$(stopped_volumes); then
+      if [[ -n $stopped ]]; then
+        note "$AMBER" "Volumes attached only to stopped containers (anonymous volumes may be pruned)"
+        while IFS= read -r volume; do note "$DIM" "  $volume"; done <<< "$stopped"
+      fi
+    else
+      warn "cannot check volumes attached to stopped containers"
+    fi
     if $VOLUMES; then
       note "$AMBER" "would try to remove $task named task volumes"
     else
@@ -412,13 +489,15 @@ fi
 section "🏗️" "Xcode DerivedData"
 dd="$HOME/Library/Developer/Xcode/DerivedData"
 dd_kb=0
-if [[ -d $dd ]]; then
+if [[ -d $dd && $(cd -P -- "$dd" && pwd -P) != "$dd" ]]; then
+  warn "skipped linked Xcode DerivedData"
+elif [[ -d $dd ]]; then
   dd_kb=$(size_kb "$dd")
   if $RUN; then
     if find "$dd" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; then
       note "$GREEN" "removed ($(human "$dd_kb"))"
     else
-      note "$RED" "some entries could not be removed"
+      fail "could not clear Xcode DerivedData ($(human "$(size_kb "$dd")") remaining)"
     fi
   else
     note "$CYAN" "would remove $(human "$dd_kb")"
@@ -458,7 +537,7 @@ if $CACHES; then
   )
   for d in "${cache_dirs[@]}"; do clean_cache "$d"; done
   if $RUN; then
-    brew cleanup --prune=all -s 2>/dev/null || true
+    brew cleanup --prune=all -s || fail "Homebrew cleanup"
   else
     note "$CYAN" "would run: brew cleanup --prune=all -s"
   fi
@@ -509,3 +588,8 @@ else
   if $FANCY && (( PROJ_KB > 0 )); then reclaim_chart; fi
   note "$DIM" "Docker and brew cleanup excluded from the estimate."
 fi
+
+if (( FAILURES || WARNINGS )); then
+  note "$AMBER" "$FAILURES failures · $WARNINGS warnings"
+fi
+if (( FAILURES )); then exit 1; fi
