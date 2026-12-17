@@ -1,5 +1,8 @@
 #!/usr/bin/env bats
 
+# shellcheck source=test/worktrees.bash
+source "$BATS_TEST_DIRNAME/worktrees.bash"
+
 # Exercise the actual entry point with no access to real stores or daemons.
 setup() {
   export HOME REAL_GIT
@@ -91,4 +94,105 @@ MOCK
   run clean_disk --run --purge-stale
   [[ $output == *"failed 1"* ]]
   [ -f "$base/refuse/precious" ]
+}
+
+old_mix_worktree() {
+  make_mix_worktree "$base/merged app"
+  git update-ref refs/remotes/origin/main HEAD
+  make_old "$project"
+}
+
+@test "preview and remove a stale worktree with a pinned Mix checkout through the installed bin symlink" {
+  old_mix_worktree
+  cache="$dependency/_build/prod/lib/.rebar3/rebar_compiler_erl"
+  mkdir -p "$cache"
+  touch "$cache/source.dag"
+  make_old "$project"
+  ln -s "$BATS_TEST_DIRNAME/../bin" "$HOME/.bin"
+  index_time=$(stat -f %m "$dependency/.git/index")
+  run "$HOME/.bin/clean-disk" --no-caches
+  [ "$status" = 0 ]
+  [[ $output == *"pinned Mix dependency apps/example/deps/widget"* && $output == *"would delete 1"* ]]
+  [ -f "$cache/source.dag" ]
+  [ "$(stat -f %m "$dependency/.git/index")" = "$index_time" ]
+  run "$HOME/.bin/clean-disk" --no-caches --run
+  [ "$status" = 0 ]
+  [[ $output == *"pinned Mix dependency"* && $output == *"deleted 1"* ]]
+  [ ! -d "$project" ]
+  git show-ref --verify refs/heads/merged
+}
+
+@test "pinned dependencies respect activity, locks and normal dirty-worktree protection" {
+  old_mix_worktree
+  touch "$dependency/module.ex"
+  clean_disk --run --purge-stale
+  [ -f "$dependency/module.ex" ]
+  make_old "$project"
+  git worktree lock "$project"
+  clean_disk --run --purge-stale
+  [ -f "$dependency/module.ex" ]
+  git worktree unlock "$project"
+  touch "$project/draft"
+  make_old "$project"
+  clean_disk --run
+  [ -f "$project/draft" ]
+  clean_disk --run --purge-stale
+  [ ! -d "$project" ]
+}
+
+@test "a stale purge cannot discard nested edits or a stash" {
+  old_mix_worktree
+  touch "$project/draft"
+  echo draft >> "$dependency/module.ex"
+  make_old "$project"
+  run clean_disk --run --purge-stale
+  [ "$status" = 0 ]
+  [[ $output == *"apps/example/deps/widget (local files)"* ]]
+  grep -q draft "$dependency/module.ex"
+  git -C "$dependency" stash push -qm draft
+  make_old "$project"
+  run clean_disk --purge-stale
+  [ "$status" = 0 ]
+  [[ $output == *"local refs or stashes"* && $output == *'would delete 0'* ]]
+  run clean_disk --run --purge-stale
+  [ "$status" = 0 ]
+  [[ $output == *"local refs or stashes"* ]]
+  git -C "$dependency" rev-parse --verify refs/stash
+  [ -f "$project/draft" ]
+}
+
+@test "a verified dependency never hides a second checkout, even with --purge-stale" {
+  old_mix_worktree
+  git init -q "$project/apps/example/deps/scratch"
+  make_old "$project"
+  run clean_disk --run --purge-stale
+  [ "$status" = 0 ]
+  [[ $output == *"contains another checkout at apps/example/deps/scratch"* ]]
+  [ -d "$project/apps/example/deps/scratch/.git" ]
+}
+
+@test "failure to run the shared verifier leaves the worktree in place" {
+  old_mix_worktree
+  printf '#!/bin/sh\nexit 1\n' > "$HOME/bin/ruby"
+  chmod +x "$HOME/bin/ruby"
+  run clean_disk --run --purge-stale
+  [ "$status" = 0 ]
+  [[ $output == *"cannot verify nested checkouts"* && $output == *'deleted 0'* ]]
+  [ -f "$dependency/module.ex" ]
+}
+
+@test "a worktree that advances during verification survives cleanup" {
+  old_mix_worktree
+  export REAL_RUBY
+  REAL_RUBY=$(command -v ruby)
+  cat > "$HOME/bin/ruby" <<'MOCK'
+#!/bin/sh
+"$REAL_RUBY" "$@" || exit 1
+git -C "$base/merged app" commit --allow-empty -qm 'new work'
+MOCK
+  chmod +x "$HOME/bin/ruby"
+  run clean_disk --run
+  [ "$status" = 0 ]
+  [[ $output == *"HEAD changed"* && $output == *"deleted 0"* ]]
+  [ "$(git -C "$project" log -1 --format=%s)" = 'new work' ]
 }

@@ -1,5 +1,8 @@
 #!/usr/bin/env bats
 
+# shellcheck source=test/worktrees.bash
+source "$BATS_TEST_DIRNAME/worktrees.bash"
+
 setup() {
   bats_require_minimum_version 1.5.0
   export HOME REAL_GIT
@@ -25,10 +28,6 @@ setup() {
   git remote set-head origin trunk
   # shellcheck source=terminal/git_commands.sh
   source "$HOME/.terminal/git_commands.sh"
-}
-
-old_branch() {
-  GIT_COMMITTER_DATE=2020-01-01T12:00:00Z git branch "$@"
 }
 
 has_branch() {
@@ -272,30 +271,9 @@ MOCK
   [ -d "$HOME/parent/.tmp/scratch/.git" ]
 }
 
-# Build a standalone detached Git dependency without contacting a package host.
 mix_checkout() {
-  project="$HOME/merged app"
-  dependency="$project/apps/example/deps/widget"
-  source_url=https://example.org/vendor/widget.git
-  git init -q -b trunk "$HOME/package"
-  echo source > "$HOME/package/module.ex"
-  printf '_build/\n*.swp\n' > "$HOME/package/.gitignore"
-  git -C "$HOME/package" add .
-  git -C "$HOME/package" commit -qm source
-  pin=$(git -C "$HOME/package" rev-parse HEAD)
-  mkdir -p apps/example
-  echo /deps/ > apps/example/.gitignore
-  touch apps/example/mix.exs
-  printf '%%{\n  "widget": {:git, "%s", "%s", [ref: "%s"]},\n}\n' "$source_url" "$pin" "$pin" > apps/example/mix.lock
-  git add apps/example
-  git commit -qm pin
+  make_mix_worktree "$HOME/merged app"
   git push -q
-  old_branch merged
-  git worktree add -q "$project" merged
-  git init -q "$dependency"
-  git -C "$dependency" fetch -q "$HOME/package" trunk:refs/remotes/origin/trunk
-  git -C "$dependency" remote add origin "$source_url"
-  git -C "$dependency" switch -q --detach "$pin"
 }
 
 @test "a clean detached Mix dependency at the committed pin permits ordinary worktree removal" {

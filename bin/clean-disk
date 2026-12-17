@@ -18,7 +18,8 @@
 # Never touched: ~/.codex/worktrees (Codex manages it), session files younger
 # than 3 days, the xmo_pr_refresh worktree, named docker volumes outside the
 # task patterns, db dumps, any worktree with a file touched in the last 7
-# days, anything active <24h.
+# days, anything active <24h. Both modes use the same nested checkout checks
+# as sup, even with --purge-stale.
 
 set -euo pipefail
 
@@ -137,9 +138,11 @@ STALE_CUTOFF=$(date -v-"${STALE_DAYS}"d '+%Y-%m-%dT%H:%M:%S')
 RECENT_CUTOFF=$(date -v-7d '+%Y-%m-%dT%H:%M:%S')
 WT_DEL=0 WT_DEL_KB=0 WT_FAIL=0
 CALLER_DIR=$(pwd -P)
+# ~/.bin is a symlink to the dotfiles bin directory.
+BIN_DIR=$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 inspect_worktree() {
-  local wt="$1" dir common marker hit changes remote reason="" kb
+  local wt="$1" dir common marker hit changes remote reason="" kb tip nested
   local remove_args=(worktree remove)
   if [[ -L "$wt" || "$CALLER_DIR/" == "$wt/"* || "$wt" == "$HOME/src/extraordinary-money/xmo_pr_refresh" ]]; then
     echo "  ⏭️ skip (protected): $wt"
@@ -181,13 +184,13 @@ inspect_worktree() {
     echo "  ⏭️ skip (active or missing index): $wt"
     return
   fi
-  if ! hit=$(find "$wt" -mindepth 1 \( \( -name .git ! -path "$wt/.git" \) -o \
-      \( ! -type d -newermt "$RECENT_CUTOFF" \) \) -print -quit) || [[ -n "$hit" ]]; then
-    echo "  ⏭️ skip (recent files, nested checkout or unreadable path): $wt"
+  if ! hit=$(find "$wt" ! -type d -newermt "$RECENT_CUTOFF" -print -quit) || [[ -n "$hit" ]]; then
+    echo "  ⏭️ skip (recent files or unreadable path): $wt"
     return
   fi
-  if ! changes=$(git --no-optional-locks -C "$wt" status --porcelain --untracked-files=normal --ignore-submodules=none) ||
-     ! remote=$(git -C "$wt" for-each-ref --contains=HEAD --count=1 --format='%(refname)' refs/remotes); then
+  if ! tip=$(git -C "$wt" rev-parse --verify 'HEAD^{commit}') ||
+     ! changes=$(git --no-optional-locks -C "$wt" status --porcelain --untracked-files=normal --ignore-submodules=none) ||
+     ! remote=$(git -C "$wt" for-each-ref --contains="$tip" --count=1 --format='%(refname)' refs/remotes); then
     echo "  ⏭️ skip (cannot verify status): $wt"
     return
   fi
@@ -209,7 +212,17 @@ inspect_worktree() {
     reason=" (stale ${STALE_DAYS}d, $reason)"
   fi
   kb=$(du -sk "$wt" | awk '{print $1+0}') || return 0
+  # The stale override applies only to the outer checkout.
+  if ! nested=$(ruby "$BIN_DIR/../terminal/worktree_checks.rb" "$wt" "$tip"); then
+    echo "  ⏭️ skip (${nested:-cannot verify nested checkouts}): $wt"
+    return
+  fi
+  [[ -z "$nested" ]] || reason+=" ($nested)"
   if $RUN; then
+    if [[ "$(git -C "$wt" rev-parse --verify HEAD)" != "$tip" ]]; then
+      echo "  ⏭️ skip (HEAD changed): $wt"
+      return
+    fi
     if ! git --git-dir="$common" "${remove_args[@]}" -- "$wt"; then
       echo "  ❌ Git refused to remove: $wt"
       WT_FAIL=$((WT_FAIL + 1))

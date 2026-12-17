@@ -104,8 +104,9 @@ clean-disk --help
 Normal runs only remove clean linked worktrees with a remote copy, an index at least a day old
 and no files touched in the last seven days. `--run --purge-stale` can **discard uncommitted edits**
 and remove worktrees on unpublished branches after 14 days of inactivity. Set `--stale-days N`
-to adjust that threshold (minimum seven days). Locks, unfinished Git operations, nested checkouts
-and unpublished detached commits stay protected.
+to adjust that threshold (minimum seven days). Locks, unfinished Git operations and unpublished
+detached commits stay protected. Even with `--purge-stale`, nested repositories must pass the
+[same checks as `sup`](#git-helpers). If verification fails, the worktree stays in place.
 
 To run normal cleanup on Mondays and Thursdays at 12:30, check a manual run first.
 
@@ -139,12 +140,12 @@ branches still published on a remote and new branches with only a creation reflo
 entry in the last 24 hours. Git's normal ignore rules apply to local files. Lock a worktree
 with `git worktree lock PATH` to keep its ignored data.
 
-Nested Git checkouts normally block removal. `sup` makes one exception for ignored Mix dependencies
-under `deps/<name>`. Each must be a standalone, detached checkout matching the source and commit
+`sup` and `clean-disk` share one check for nested Git repositories. Only ignored Mix dependencies
+under `deps/<name>` qualify. Each must be a standalone, detached checkout matching the source and commit
 in that worktree’s committed `mix.lock`. The commit must be reachable from a cached origin ref.
 Local branches, stashes, unreachable objects, hidden edits and extra files block removal.
-Only Rebar’s ignored compiler cache (`source.dag`) is allowed. The preview names each verified
-dependency or shows the first path that blocked cleanup. `clean-disk` still skips nested checkouts.
+Only Rebar’s ignored compiler cache (`source.dag`) is allowed. Both previews name the verified
+dependencies or show the first path that blocked cleanup.
 
 Ancestry is checked against the fetched origin tip. Squashes require identical changes to paths,
 file modes and contents, with the affected files still matching upstream. `SUP_PATCH_ID_WINDOW`
