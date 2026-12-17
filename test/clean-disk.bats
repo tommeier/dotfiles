@@ -270,3 +270,24 @@ MOCK
   [ ! -f "$sessions/"$'old\nfile' ]
   [ -f "$sessions/new" ]
 }
+
+@test "normal and quick cleanup preserve Terraform providers linked from existing checkouts" {
+  local disk="$BATS_TEST_DIRNAME/../bin/clean-disk"
+  local cache="$HOME/.cache/terraform-plugins" provider="registry.terraform.io/hashicorp/google/7.44.0/darwin_arm64"
+  local data="$repo/.terraform/providers" validation="$repo/.tmp/terraform-validate-data/providers"
+  mkdir -p "$cache/$provider" "$cache/terraform-test/$provider" "$data/${provider%/*}" "$validation/${provider%/*}"
+  echo installed > "$cache/$provider/plugin"
+  echo installed > "$cache/terraform-test/$provider/plugin"
+  ln -s "$cache/$provider" "$data/$provider"
+  ln -s "$cache/terraform-test/$provider" "$validation/$provider"
+  run "$disk"
+  [ "$status" = 0 ]
+  [[ "$output" != *"$cache"* ]]
+  for mode in normal quick; do
+    mkdir -p "$HOME/.cache/buildkite"
+    if [[ $mode == quick ]]; then "$disk" --run --quick; else "$disk" --run; fi
+    [ -f "$data/$provider/plugin" ]
+    [ -f "$validation/$provider/plugin" ]
+    [ ! -d "$HOME/.cache/buildkite" ]
+  done
+}

@@ -110,6 +110,10 @@ in free space on the volume containing your home directory.
 With `--run` it also skips measuring the pnpm and app caches before deleting them.
 The same worktree checks and deletion rules apply in both modes.
 
+`clean-disk` preserves `~/.cache/terraform-plugins` in every mode. Terraform links provider
+directories in existing checkouts directly to this cache. Deleting it leaves broken symlinks
+that can prevent `terraform init` from reinstalling the providers.
+
 Normal runs only remove clean linked worktrees with a remote copy, an index at least a day old
 and no files touched in the last seven days. `--run --purge-stale` can **discard uncommitted edits**
 and remove worktrees on unpublished branches after 14 days of inactivity. Set `--stale-days N`

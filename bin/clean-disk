@@ -23,7 +23,8 @@
 # than 3 days, the xmo_pr_refresh worktree, named docker volumes outside the
 # task patterns, db dumps, any worktree with a file touched in the last 7
 # days, anything active <24h. Both modes use the same nested checkout checks
-# as sup, even with --purge-stale.
+# as sup, even with --purge-stale. The shared Terraform provider cache stays
+# in place because initialised working directories link directly to it.
 
 set -euo pipefail
 
@@ -441,7 +442,8 @@ fi
 
 # --- App caches ---------------------------------------------------------------
 # Known-safe rebuildable caches (pnpm's is handled with the store above);
-# everything here re-downloads or rebuilds itself on next use.
+# everything here re-downloads or rebuilds itself on next use. Exclude
+# terraform-plugins because a dangling provider symlink blocks init.
 section "🧺" "App caches"
 CACHE_KB=0
 if $CACHES; then
@@ -450,7 +452,6 @@ if $CACHES; then
     "$HOME/Library/Caches/Google"
     "$HOME/Library/Caches/com.openai.codex"
     "$HOME/Library/Caches/com.spotify.client"
-    "$HOME/.cache/terraform-plugins"
     "$HOME/.cache/buildkite"
     "$HOME/.cache/codex-runtimes"
     "$HOME/.cache/node"
