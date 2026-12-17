@@ -96,10 +96,19 @@ Docker, Xcode DerivedData and app caches. Use `--sessions-cap-gb N` for an optio
 
 ```bash
 clean-disk                   # preview removals and estimated space
+cleandisk --quick            # same estimate without the extra reports
 clean-disk --run             # apply normal cleanup
 clean-disk --purge-stale     # preview the optional worktree purge
 clean-disk --help
 ```
+
+`cleandisk` is a shell alias for `clean-disk`. The preview ranks estimated savings by category.
+Docker and Homebrew cleanup can free additional space. After a run, the summary shows the change
+in free space on the volume containing your home directory.
+
+`--quick` skips Docker's size report, the simulator list and the largest-cache survey.
+With `--run` it also skips measuring the pnpm and app caches before deleting them.
+The same worktree checks and deletion rules apply in both modes.
 
 Normal runs only remove clean linked worktrees with a remote copy, an index at least a day old
 and no files touched in the last seven days. `--run --purge-stale` can **discard uncommitted edits**
@@ -131,6 +140,7 @@ This copies `launchd/au.xmo.clean-disk.plist` into `~/Library/LaunchAgents`
 | `glog` | Fuzzy search git log (fzf + git) |
 
 From the parent directory, run `sup --audit xmo xmo_2 xmo_3` to check three clones together.
+The audit shows per-repository results and combined totals. A dirty worktree counts as kept.
 Both previews leave the shell, checkouts and refs alone. A later `sup` fetches first, so the result can change.
 Stashes are never dropped. Sharing a commit is a review hint and never a reason to delete a branch.
 
@@ -155,6 +165,9 @@ Unoccupied branches older than that window only get the ancestry check.
 `remote_sup` checks GitHub even during preview. It needs `gh` access to the default branch and all
 open pull requests. It excludes their heads and bases, occupied branches and protected names.
 A changed remote tip blocks the whole deletion batch. Other remotes are only fetched.
+
+In a terminal, `sup` and `clean-disk` highlight actions and shorten paths. For plain text and
+full paths, set `NO_COLOR=1` or pipe the output. Redirected logs stay free of terminal formatting.
 
 The helpers use Ruby's standard library. Run `bats test` to test with disposable repositories.
 

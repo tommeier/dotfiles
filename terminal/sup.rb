@@ -10,21 +10,87 @@ require_relative 'worktree_checks'
 class Sup
   include WorktreeChecks
 
+  DECORATE = $stdout.tty? && ENV['TERM'] != 'dumb' && ENV['NO_COLOR'].to_s.empty?
   PROTECTED = %w[main master dev development staging production].freeze
+
+  attr_reader :removed, :deleted, :remote_deleted, :kept, :dirty, :stashes, :shared
+
+  def self.style(text, colour)
+    DECORATE ? "\e[#{colour}m#{text}\e[0m" : text
+  end
+
+  def self.count(n, noun, plural = "#{noun}s")
+    "#{n} #{n == 1 ? noun : plural}"
+  end
+
+  def self.summary(repos, preview, started)
+    removed = repos.sum(&:removed)
+    deleted = repos.sum(&:deleted)
+    remote = repos.sum(&:remote_deleted)
+    if removed + deleted + remote == 0
+      action = 'Nothing to remove'
+    else
+      counts = [count(removed, 'worktree'), count(deleted, 'branch', 'branches')]
+      counts << count(remote, 'remote branch', 'remote branches') if remote.positive?
+      action = "#{preview ? 'Would remove' : 'Removed'} #{counts.join(', ')}"
+    end
+    icon = DECORATE ? (preview ? '◆ ' : '✓ ') : ''
+    parts = [style("#{icon}#{action}", preview ? '1;36' : '1;32')]
+    kept = repos.sum(&:kept)
+    dirty = repos.sum(&:dirty)
+    if kept.positive?
+      detail = dirty.positive? ? style(" (#{dirty} dirty)", 33) : ''
+      parts << "#{kept} kept#{detail}"
+    end
+    if repos.size > 1
+      parts << count(repos.sum(&:stashes), 'stash', 'stashes')
+      parts << count(repos.sum(&:shared), 'shared tip')
+    end
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    "#{parts.join(' · ')}  #{style(format('%.1fs', elapsed), 2)}"
+  end
 
   def initialize(preview:, audit:, remote:, window:)
     @preview, @audit, @remote, @window = preview, audit, remote, window
-    @removed = @deleted = @kept = 0
+    @removed = @deleted = @remote_deleted = @kept = @dirty = @stashes = @shared = 0
+  end
+
+  def display_path(path, relative: true)
+    return path unless DECORATE
+    return '.' if relative && path == @root
+    return "./#{path.delete_prefix(@root + '/')}" if relative && path.start_with?(@root + '/')
+
+    path.sub(/\A#{Regexp.escape(Dir.home)}\//, '~/')
+  end
+
+  def tree_label(tree)
+    path = display_path(tree.fetch('worktree'))
+    return path unless tree['branch']
+
+    "#{tree['branch']}  #{Sup.style(path, 2)}"
+  end
+
+  def phase(text)
+    puts "  #{Sup.style('>', 36)} #{text}"
+  end
+
+  def header
+    mode = @preview ? 'PREVIEW' : 'APPLY'
+    mode = 'AUDIT' if @audit
+    icon = DECORATE ? (@preview ? '🔎 ' : '🌳 ') : ''
+    title = "#{icon}#{@remote ? 'remote_sup' : 'sup'}"
+    badge = Sup.style(" #{mode} ", @preview ? '1;7;36' : '1;7;33')
+    root = Sup.style(display_path(@root, relative: false), 1)
+    puts "#{title} #{badge} #{root}#{@preview ? '  (local refs, no fetch)' : ''}"
   end
 
   def run
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     @root = git('rev-parse', '--show-toplevel').chomp
-    puts "==> #{@root}"
-    if @preview
-      puts '==> Preview using local remote-tracking refs (no fetch)'
-    else
+    header
+    unless @preview
       git('remote').lines(chomp: true).each do |remote|
-        puts "==> Fetching and pruning #{remote}"
+        phase "Fetching and pruning #{remote}"
         git('fetch', '--prune', '--tags', remote)
       end
       git('worktree', 'prune')
@@ -50,8 +116,7 @@ class Sup
       end
       git('gc', '--auto')
     end
-    puts "==> #{@preview ? 'Would remove' : 'Removed'} #{@removed} worktree(s), " \
-         "#{@deleted} branch(es). Kept #{@kept} for review."
+    puts "  #{Sup.summary([self], @preview, started)}"
     @destination
   end
 
@@ -76,7 +141,7 @@ class Sup
     unless changes.empty?
       sample = changes.take(@audit ? 12 : 3)
       more = changes.size - sample.size
-      reasons << "dirty #{sample.join(@audit ? "\n      " : ', ')}#{more.positive? ? " (+#{more} more)" : ''}"
+      reasons << "dirty\n      #{sample.join("\n      ")}#{more.positive? ? " (+#{more} more)" : ''}"
     end
     reasons.join(', ') unless reasons.empty?
   rescue Error => e
@@ -110,10 +175,12 @@ class Sup
       if @rebasing.include?(@default)
         raise Error, "#{@default} is being rebased"
       end
-      puts "==> #{@preview ? 'Would update' : 'Updating'} #{@default} to #{@target[0, 10]}"
+      phase "#{@preview ? 'Would update' : 'Updating'} #{@default} to #{@target[0, 10]}"
       unless @preview
         if home
-          puts git('-C', home['worktree'], 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', @target)
+          options = %w[--ff-only --no-autostash --no-overwrite-ignore]
+          options << '--no-stat' if DECORATE
+          puts git('-C', home['worktree'], 'merge', *options, @target)
         elsif local
           git('update-ref', '-m', 'sup: fast-forward', "refs/heads/#{@default}", @target, local)
         else
@@ -128,10 +195,10 @@ class Sup
     if home
       return if home.key?('locked') || home.key?('prunable')
 
-      puts "==> #{@preview ? 'Would switch' : 'Switching'} to #{home['worktree']}"
+      phase "#{@preview ? 'Would switch' : 'Switching'} to #{display_path(home['worktree'])}"
       @destination = home['worktree'] unless @preview
     else
-      puts "==> #{@preview ? 'Would switch' : 'Switching'} to #{@default}"
+      phase "#{@preview ? 'Would switch' : 'Switching'} to #{@default}"
       git('switch', '--no-guess', '--no-overwrite-ignore', @default) unless @preview
       current['branch'] = @default
       current['HEAD'] = @target
@@ -143,20 +210,44 @@ class Sup
   end
 
   def report_inventory
-    puts '==> Stashes and shared local tips (review only)'
-    print git('stash', 'list', '--format=  %gd %h %cr %gs')
-    @heads.group_by { |_, sha| sha }.each do |sha, entries|
-      puts "  #{sha[0, 10]}  #{entries.map(&:first).join(', ')}" if entries.size > 1
-    end
+    stashes = git('stash', 'list', '--format=    %gd %h %cr %gs').lines
+    tips = @heads.group_by { |_, sha| sha }.select { |_, entries| entries.size > 1 }
+    @stashes = stashes.size
+    @shared = tips.size
+    return if stashes.empty? && tips.empty?
+
+    phase "#{Sup.count(@stashes, 'stash', 'stashes')} · #{Sup.count(@shared, 'shared tip')} (review only)"
+    puts stashes
+    tips.each { |sha, entries| puts "    #{sha[0, 10]}  #{entries.map(&:first).join(', ')}" }
+  end
+
+  def row(status, colour, label, detail)
+    badge = Sup.style("[#{status}]".ljust(14), colour)
+    puts "  #{badge} #{label}#{detail}"
   end
 
   def keep(label, reason)
-    puts "  - [kept] #{label} (#{reason})"
+    @dirty += 1 if reason.include?("dirty\n")
+    case reason
+    when 'unmerged', 'locked', 'occupied'
+      row(reason, 2, label, '')
+    when /\Adirty\n/
+      row('dirty', 33, label, reason.delete_prefix('dirty'))
+    else
+      row('kept', 33, label, "  (#{reason})")
+    end
     @kept += 1
   end
 
   def clean_local
-    puts "==> Checking local work against origin/#{@default} (#{@target[0, 10]})"
+    inventory = "#{Sup.count(@trees.size, 'worktree')} · #{Sup.count(@heads.size, 'branch', 'branches')}"
+    phase "Checking #{inventory} against origin/#{@default} (#{@target[0, 10]})"
+    # Bound concurrent Git reads and keep output in Git's order. Removal
+    # still re-checks registration and status synchronously just before Git runs.
+    blockers = @trees.each_slice(4).flat_map do |batch|
+      jobs = batch.map { |tree| Thread.new { [tree.fetch('worktree'), blocker(tree)] } }
+      jobs.map(&:value)
+    end.to_h
     merged = refs('refs/heads', "--merged=#{@target}")
     live = @published.keys.map { |name| name.partition('/').last }.to_set
     occupied = @trees.group_by { |t| t['branch'] }
@@ -165,11 +256,11 @@ class Sup
       name = tree['branch']
       next if name && !protected?(name) && @heads.key?(name)
 
-      reason = blocker(tree)
+      reason = blockers.fetch(tree['worktree'])
       if name
-        keep("#{tree['worktree']} (#{name})", reason) if reason
+        keep(tree_label(tree), reason) if reason
       else
-        keep(tree['worktree'], ["detached #{tree['HEAD'][0, 10]}", reason].compact.join(', '))
+        keep(tree_label(tree), ["detached #{tree['HEAD'][0, 10]}", reason].compact.join(', '))
       end
     end
 
@@ -178,8 +269,8 @@ class Sup
 
       trees = occupied.fetch(name, [])
       tree = trees.first
-      label = tree ? "#{tree['worktree']} (#{name})" : name
-      reason = tree && blocker(tree)
+      label = tree ? tree_label(tree) : name
+      reason = tree && blockers.fetch(tree['worktree'])
       reason ||= 'tip changed' if tree && tree['HEAD'] != sha
       if reason
         keep(label, reason)
@@ -234,7 +325,7 @@ class Sup
       git('branch', '-D', '--', name)
     end
     @deleted += 1
-    puts "  x [#{@preview ? 'would delete' : 'deleted'}] #{label} (#{kind})"
+    row(@preview ? 'would delete' : 'deleted', @preview ? 36 : 32, label, "  (#{kind})")
   end
 
   # A squash must change exactly the same paths, file modes and before/after
@@ -293,10 +384,11 @@ class Sup
     prs.lines(chomp: true).each { |name| candidates.delete(name) }
     return if candidates.empty?
 
-    puts "==> #{@preview ? 'Would delete' : 'Deleting'} from origin: #{candidates.keys.join(', ')}"
+    phase "#{@preview ? 'Would delete' : 'Deleting'} from origin: #{candidates.keys.join(', ')}"
     leases = candidates.map { |name, sha| "--force-with-lease=refs/heads/#{name}:#{sha}" }
     deletes = candidates.keys.map { |name| ":refs/heads/#{name}" }
     git('push', '--atomic', '--no-follow-tags', *leases, 'origin', *deletes) unless @preview
+    @remote_deleted = candidates.size
     candidates.each_key { |name| @published.delete("origin/#{name}") }
   end
 end
@@ -310,6 +402,7 @@ options = OptionParser.new do |opts|
   opts.on('-n', '--dry-run', 'Preview using already fetched refs') { preview = true }
   opts.on('--audit', 'Preview and list worktrees, stashes and duplicate branch tips') { audit = preview = true }
   opts.on('-h', '--help', 'Show this help') { puts opts; exit }
+  opts.separator 'Terminal styles are automatic. Set NO_COLOR=1 for plain output.'
 end
 begin
   options.parse!
@@ -322,14 +415,22 @@ end
 
 ENV['GIT_OPTIONAL_LOCKS'] = '0'
 ENV['GIT_NO_LAZY_FETCH'] = '1' if preview
-failed = false
-(ARGV.empty? ? ['.'] : ARGV).each do |dir|
+started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+dirs = ARGV.empty? ? ['.'] : ARGV
+completed = []
+dirs.each_with_index do |dir, index|
+  puts if index.positive?
   Dir.chdir(dir) do
-    destination = Sup.new(preview: preview, audit: audit, remote: remote, window: window.to_i).run
+    repo = Sup.new(preview: preview, audit: audit, remote: remote, window: window.to_i)
+    destination = repo.run
     IO.new(3).write(destination) if destination
+    completed << repo
   end
 rescue WorktreeChecks::Error, SystemCallError => e
   warn "sup (#{dir}) stopped. #{e.message}"
-  failed = true
 end
-exit 1 if failed
+exit 1 unless completed.size == dirs.size
+
+if dirs.size > 1
+  puts "\n#{Sup.style("#{dirs.size} repositories", 1)}  #{Sup.summary(completed, preview, started)}"
+end

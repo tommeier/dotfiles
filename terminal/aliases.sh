@@ -42,6 +42,7 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
 # System commands
 # =============================================================================
 alias cls='tput clear'
+alias cleandisk='clean-disk'
 alias flushdns='dscacheutil -flushcache && sudo killall -HUP mDNSResponder'
 alias reload="source ~/.zshrc"
 alias edit_hostfile='$EDITOR /private/etc/hosts'

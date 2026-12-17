@@ -5,6 +5,7 @@ source "$BATS_TEST_DIRNAME/worktrees.bash"
 
 # Exercise the actual entry point with no access to real stores or daemons.
 setup() {
+  bats_require_minimum_version 1.5.0
   export HOME REAL_GIT
   HOME="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/home"
   export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.org
@@ -195,4 +196,77 @@ MOCK
   [ "$status" = 0 ]
   [[ $output == *"HEAD changed"* && $output == *"deleted 0"* ]]
   [ "$(git -C "$project" log -1 --format=%s)" = 'new work' ]
+}
+
+# Give both previews the same known sizes, independent of APFS block allocation.
+cache_fixture() {
+  mkdir -p "$HOME/Library/pnpm/store" "$HOME/Library/Caches/Google" "$HOME/Library/Caches/Other Tools"
+  cat > "$HOME/bin/du" <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$HOME/scans"
+case "$*" in
+  *-d1*) printf '9000\t%s/Library/Caches\n8000\t%s/Library/Caches/Other Tools\n' "$HOME" "$HOME" ;;
+  *pnpm/store) printf '3072\t%s\n' "$2" ;;
+  *Google) printf '1024\t%s\n' "$2" ;;
+  *) exec /usr/bin/du "$@" ;;
+esac
+MOCK
+  cat > "$HOME/bin/docker" <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$HOME/scans"
+MOCK
+  chmod +x "$HOME/bin/du" "$HOME/bin/docker"
+}
+
+@test "quick preview measures the same targets and skips only reports" {
+  cache_fixture
+  local disk="$BATS_TEST_DIRNAME/../bin/clean-disk"
+  run "$disk"
+  [ "$status" = 0 ]
+  [[ $output == *"4.0 MiB estimated reclaim"* && $output == *"Other Tools"* ]]
+  [[ $output == *"iOS simulator"* && $output != *$'\033['* ]]
+  grep -q 'system df' "$HOME/scans"
+  : > "$HOME/scans"
+  run "$disk" --quick
+  [ "$status" = 0 ]
+  [[ $output == *"4.0 MiB estimated reclaim"* && $output != *"Other Tools"* && $output != *"iOS simulator"* ]]
+  run ! grep -Eq 'system df|-d1' "$HOME/scans"
+  grep -q 'volume ls' "$HOME/scans"
+  [ -d "$HOME/Library/pnpm/store" ]
+  [ -d "$HOME/Library/Caches/Google" ]
+
+  : > "$HOME/scans"
+  run "$disk" --quick --run
+  [ "$status" = 0 ]
+  run ! grep -Eq 'pnpm/store|Google' "$HOME/scans"
+  [ ! -d "$HOME/Library/pnpm/store" ]
+  [ ! -d "$HOME/Library/Caches/Google" ]
+  [ -d "$HOME/Library/Caches/Other Tools" ]
+}
+
+@test "macOS bash preview ranks reclaimable sizes in a terminal and respects NO_COLOR" {
+  cache_fixture
+  export TERM=xterm-256color
+  unset NO_COLOR
+  local disk="$BATS_TEST_DIRNAME/../bin/clean-disk"
+  run /usr/bin/script -q /dev/null /bin/bash "$disk" --quick </dev/null
+  [ "$status" = 0 ]
+  [[ $output == *$'\033['* && $output == *"█"*"75%"*"pnpm"*"25%"*"App caches"* ]]
+  run /usr/bin/script -q /dev/null env NO_COLOR=1 /bin/bash "$disk" --quick </dev/null
+  [ "$status" = 0 ]
+  [[ $output == *"4.0 MiB estimated reclaim"* && $output != *$'\033['* && $output != *"🧹"* ]]
+}
+
+@test "one scan counts old session files with newlines and excludes recent sessions" {
+  local sessions="$HOME/.codex/sessions"
+  mkdir -p "$sessions"
+  printf 'old' > "$sessions/"$'old\nfile'
+  touch -t 202001011200 "$sessions/"$'old\nfile'
+  printf 'new' > "$sessions/new"
+  run clean_disk --quick
+  [ "$status" = 0 ]
+  [[ $output == *"1 KiB"*"sessions (1 file older"*"1 KiB estimated reclaim"* ]]
+  clean_disk --quick --run
+  [ ! -f "$sessions/"$'old\nfile' ]
+  [ -f "$sessions/new" ]
 }

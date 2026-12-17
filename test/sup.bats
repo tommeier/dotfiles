@@ -74,7 +74,7 @@ advance_remote() {
   git rev-parse HEAD > "$(git -C "$HOME/merging | café" rev-parse --absolute-git-dir)/MERGE_HEAD"
   run startup
   [ "$status" = 0 ]
-  [[ $output == *'Removed 1 worktree(s), 1 branch(es)'* ]]
+  [[ $output == *'Removed 1 worktree, 1 branch'* ]]
   [[ $output == *'?? note'* && $output == *'MERGE_HEAD'* && $output != *'worktree-occupied'* ]]
   [ ! -d "$HOME/clean | café" ]
   run ! has_branch clean
@@ -96,6 +96,7 @@ advance_remote() {
   run startup --audit "$repo" "$HOME/other"
   [ "$status" = 0 ]
   [[ $output == *"stash@{0}"*"keep me"* && $output == *"copy, feature"* && $output == *"$HOME/other"* ]]
+  [[ $output == *"2 repositories"*"1 stash"*"1 shared tip"* ]]
   has_branch copy
   [ "$(git stash list | wc -l)" -eq 1 ]
   [ "$(git branch --show-current)" = feature ]
@@ -293,7 +294,7 @@ mix_checkout() {
   has_branch merged
   run startup
   [ "$status" = 0 ]
-  [[ $output == *'Removed 1 worktree(s), 1 branch(es)'* ]]
+  [[ $output == *'Removed 1 worktree, 1 branch'* ]]
   [ ! -d "$project" ]
   run ! has_branch merged
 }
@@ -416,4 +417,44 @@ expect_kept() {
   FILTER_BRANCH_SQUELCH_WARNING=1 delete_file_from_all_git_history 'logged [1].txt'
   run ! git cat-file -e 'HEAD:logged [1].txt'
   git cat-file -e 'HEAD:logged 1.txt'
+}
+
+@test "terminal audit highlights dirty files and leaves piped and NO_COLOR output plain" {
+  echo edits >> tracked
+  export TERM=xterm-256color
+  unset NO_COLOR
+  run startup --audit
+  [ "$status" = 0 ]
+  [[ $output == *"1 dirty"* && $output == *"M tracked"* && $output != *$'\033['* ]]
+  [[ $output != *"review only"* ]]
+
+  # shellcheck disable=SC2016 # expand HOME inside the tty
+  local audit='source "$HOME/.terminal/git_commands.sh"; startup --audit'
+  run /usr/bin/script -q /dev/null /bin/zsh -fc "$audit" </dev/null
+  [ "$status" = 0 ]
+  [[ $output == *$'\033['* && $output == *"AUDIT"* && $output == *"[dirty]"* ]]
+  [[ $output == *"~/my repo"* && $output == *"M tracked"* ]]
+  run /usr/bin/script -q /dev/null env NO_COLOR=1 /bin/zsh -fc "$audit" </dev/null
+  [ "$status" = 0 ]
+  [[ $output == *"1 dirty"* && $output != *$'\033['* && $output != *"🔎"* ]]
+}
+
+@test "a file created after the batched status scan stops removal" {
+  old_branch candidate
+  git worktree add -q "$HOME/candidate" candidate
+  cat > "$HOME/bin/git" <<'MOCK'
+#!/bin/sh
+if [ "$2" = "$HOME/candidate" ] && [ "$3" = status ]; then
+  "$REAL_GIT" "$@" || exit 1
+  echo new > "$HOME/candidate/note"
+  exit 0
+fi
+exec "$REAL_GIT" "$@"
+MOCK
+  chmod +x "$HOME/bin/git"
+  run startup
+  [ "$status" != 0 ]
+  [[ $output == *"Worktree changed at"* ]]
+  [ -f "$HOME/candidate/note" ]
+  has_branch candidate
 }
